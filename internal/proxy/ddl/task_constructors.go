@@ -556,6 +556,27 @@ func NewCreateSnapshotTask(ctx context.Context, node taskmodel.TaskNode, req *mi
 	}
 }
 
+// NewCreateAllSnapshotsTask constructs a CreateAllSnapshotsTask.
+func NewCreateAllSnapshotsTask(ctx context.Context, node taskmodel.TaskNode, req *milvuspb.CreateAllSnapshotsRequest) *CreateAllSnapshotsTask {
+	return &CreateAllSnapshotsTask{
+		baseTask:  baseTask{MetaCache: node.GetMetaCache()},
+		ctx:       ctx,
+		Condition: NewTaskCondition(ctx),
+		req:       req,
+		mixCoord:  node.MixCoord(),
+	}
+}
+
+func NewGetCreateAllSnapshotsStateTask(ctx context.Context, node taskmodel.TaskNode, req *milvuspb.GetCreateAllSnapshotsStateRequest) *GetCreateAllSnapshotsStateTask {
+	return &GetCreateAllSnapshotsStateTask{
+		baseTask:  baseTask{MetaCache: node.GetMetaCache()},
+		ctx:       ctx,
+		Condition: NewTaskCondition(ctx),
+		req:       req,
+		mixCoord:  node.MixCoord(),
+	}
+}
+
 // NewDropSnapshotTask constructs a DropSnapshotTask.
 func NewDropSnapshotTask(ctx context.Context, node taskmodel.TaskNode, req *milvuspb.DropSnapshotRequest) *DropSnapshotTask {
 	return &DropSnapshotTask{
@@ -703,10 +724,20 @@ func (t *DropIndexTask) Result() *commonpb.Status                               
 func (t *GetIndexBuildProgressTask) Result() *milvuspb.GetIndexBuildProgressResponse { return t.result }
 func (t *GetIndexStateTask) Result() *milvuspb.GetIndexStateResponse                 { return t.result }
 func (t *CreateSnapshotTask) Result() *commonpb.Status                               { return t.result }
-func (t *DropSnapshotTask) Result() *commonpb.Status                                 { return t.result }
-func (t *DescribeSnapshotTask) Result() *milvuspb.DescribeSnapshotResponse           { return t.result }
-func (t *ListSnapshotsTask) Result() *milvuspb.ListSnapshotsResponse                 { return t.result }
-func (t *RestoreSnapshotTask) Result() *milvuspb.RestoreSnapshotResponse             { return t.result }
+
+func (t *CreateAllSnapshotsTask) Result() *milvuspb.CreateAllSnapshotsResponse {
+	return t.result.Load()
+}
+
+func (t *DropSnapshotTask) Result() *commonpb.Status                       { return t.result }
+func (t *DescribeSnapshotTask) Result() *milvuspb.DescribeSnapshotResponse { return t.result }
+func (t *ListSnapshotsTask) Result() *milvuspb.ListSnapshotsResponse       { return t.result }
+func (t *RestoreSnapshotTask) Result() *milvuspb.RestoreSnapshotResponse   { return t.result }
+
+func (t *GetCreateAllSnapshotsStateTask) Result() *milvuspb.GetCreateAllSnapshotsStateResponse {
+	return t.result
+}
+
 func (t *GetRestoreSnapshotStateTask) Result() *milvuspb.GetRestoreSnapshotStateResponse {
 	return t.result
 }
@@ -714,6 +745,7 @@ func (t *GetRestoreSnapshotStateTask) Result() *milvuspb.GetRestoreSnapshotState
 func (t *ListRestoreSnapshotJobsTask) Result() *milvuspb.ListRestoreSnapshotJobsResponse {
 	return t.result
 }
+
 func (t *PinSnapshotDataTask) Result() *milvuspb.PinSnapshotDataResponse { return t.result }
 func (t *UnpinSnapshotDataTask) Result() *commonpb.Status                { return t.result }
 

@@ -967,6 +967,7 @@ func TestSnapshotMeta_Reload_Success_WithMockey(t *testing.T) {
 
 	// Assert
 	assert.NoError(t, err)
+	assert.True(t, sm.HasSnapshotName(snapshotInfo.Name))
 	// Verify snapshot info was inserted into map immediately
 	info, exists := sm.SnapshotID2Info.Get(snapshotData.SnapshotInfo.Id)
 	assert.True(t, exists)
@@ -1260,6 +1261,7 @@ func TestSnapshotMeta_SaveSnapshot_Success_WithMockey(t *testing.T) {
 
 	// Assert
 	assert.NoError(t, err)
+	assert.True(t, sm.HasSnapshotName(snapshotData.SnapshotInfo.Name))
 	assert.Equal(t, 2, catalogSaveCalls, "2PC should call catalog.SaveSnapshot twice")
 	// Verify snapshot info was inserted
 	info, exists := sm.SnapshotID2Info.Get(snapshotData.SnapshotInfo.GetId())
@@ -1400,6 +1402,7 @@ func TestSnapshotMeta_DropSnapshot_Success_WithMockey(t *testing.T) {
 
 	// Assert
 	assert.NoError(t, err)
+	assert.False(t, sm.HasSnapshotName(snapshotName))
 	// Verify snapshot was removed from both maps and secondary indexes
 	_, exists := sm.SnapshotID2Info.Get(snapshotData.SnapshotInfo.GetId())
 	assert.False(t, exists)
@@ -2812,6 +2815,7 @@ func TestSnapshotMeta_SaveSnapshotWithProtection(t *testing.T) {
 	cleanup := saveTestSnapshots(t, sm, snapshot)
 	defer cleanup()
 
+	assert.False(t, sm.IsCollectionL0CompactionBlocked(snapshot.SnapshotInfo.CollectionId))
 	// Segments from the snapshot should be protected
 	for _, seg := range snapshot.Segments {
 		assert.True(t, sm.IsSegmentCompactionProtected(seg.GetSegmentId()),
@@ -2993,6 +2997,88 @@ func TestSnapshotMeta_DropSnapshot_ClearsGCProtectionForTTL0(t *testing.T) {
 		"segment %d must be GC-unblocked after dropping the only snapshot referencing it", segID)
 	assert.False(t, sm.segmentReferencedByGC.Contain(segID),
 		"segmentReferencedByGC must not retain dropped snapshot's segments")
+}
+
+func TestSnapshotMeta_PinnedGenerationProtection(t *testing.T) {
+	paramtable.Init()
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			ctx := t.Context()
+			cat := newMemSnapshotCatalog()
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			sm, err := NewSnapshotMeta(ctx, cat, cm)
+			require.NoError(t, err)
+			t.Cleanup(sm.Close)
+			expiry := uint64(time.Now().Add(time.Hour).Unix())
+			old := newTestSmallSnapshotData(100, 10, "cut")
+			old.SnapshotInfo.CompactionExpireTime = expiry
+			require.NoError(t, sm.SaveSnapshot(ctx, old))
+			_, _, err = sm.PinSnapshotWithID(ctx, 100, 10, "cut", 0, 91)
+			require.NoError(t, err)
+			next := newTestSmallSnapshotData(100, 11, "cut")
+			next.SnapshotInfo.Replicable = true
+			next.SnapshotInfo.CompactionExpireTime = expiry + 3600
+			next.Segments[0].SegmentId = old.Segments[0].SegmentId
+			require.NoError(t, sm.saveSnapshot(ctx, next, 10))
+			if restart {
+				sm.Close()
+				sm, err = NewSnapshotMeta(ctx, cat, cm)
+				require.NoError(t, err)
+				t.Cleanup(sm.Close)
+				require.Eventually(t, func() bool {
+					return !sm.IsCollectionCompactionBlocked(100)
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+
+			protectionUntil := func() uint64 {
+				sm.SegmentProtectionMu.RLock()
+				defer sm.SegmentProtectionMu.RUnlock()
+				return sm.SegmentProtectionUntil[1010]
+			}
+			require.Equal(t, expiry+3600, protectionUntil())
+			require.NoError(t, sm.DropSnapshot(ctx, 100, "cut"))
+			require.True(t, sm.IsPinActive(91))
+			require.True(t, sm.IsSegmentGCBlocked(100, 1010))
+			require.True(t, sm.IsSegmentCompactionProtected(1010))
+			require.Equal(t, expiry, protectionUntil())
+			sm.RebuildAllSegmentProtection()
+			require.Equal(t, expiry, protectionUntil())
+
+			_, _, _, err = sm.UnpinSnapshot(ctx, 91)
+			require.NoError(t, err)
+			retired, ok := sm.SnapshotID2Info.Get(10)
+			require.True(t, ok)
+			cleaned, err := sm.CleanupDeletingSnapshot(ctx, retired, func(ctx context.Context) error {
+				return sm.writer.Drop(ctx, retired.GetS3Location())
+			})
+			require.NoError(t, err)
+			require.True(t, cleaned)
+			require.False(t, sm.IsSegmentCompactionProtected(1010))
+			require.False(t, sm.IsSegmentGCBlocked(100, 1010))
+		})
+	}
+}
+
+func TestSnapshotMeta_BatchIgnoresRetiredPins(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	sm, err := NewSnapshotMeta(ctx, newMemSnapshotCatalog(), storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())))
+	require.NoError(t, err)
+	defer sm.Close()
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(200, 10, "daily")))
+	_, _, err = sm.PinSnapshotWithID(ctx, 200, 10, "daily", 0, 91)
+	require.NoError(t, err)
+	_, err = sm.DropSnapshotsByCollection(ctx, 200)
+	require.NoError(t, err)
+	require.True(t, sm.IsPinActive(91))
+	require.False(t, sm.HasSnapshotName("daily"))
+
+	require.NoError(t, sm.SaveSnapshot(ctx, newTestSmallSnapshotData(100, 11, "daily")))
+	job := &datapb.BatchSnapshotJob{JobId: 1, SnapshotName: "daily", CursorCollectionId: 100}
+	manager := &BatchSnapshotManager{snapshots: &Manager{snapshotMeta: sm}}
+	manager.applyPostCursorOutcomes(job, map[int64]batchCollResult{200: {outcome: batchOutcomeSkipped}})
+	require.EqualValues(t, 1, job.SucceededCollections)
+	require.EqualValues(t, 1, job.SkippedCollections)
 }
 
 func TestSnapshotMeta_DropSnapshot_RetainsProtectionFromOtherSnapshot(t *testing.T) {

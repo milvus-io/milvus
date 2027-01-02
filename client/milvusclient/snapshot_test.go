@@ -42,6 +42,16 @@ type snapshotServiceClientStub struct {
 	milvuspb.MilvusServiceClient
 }
 
+// Keep the legacy test server compatible with the new RPCs. The batch tests
+// patch the client interface directly, without generating new expectations.
+func (*MilvusServiceServer) CreateAllSnapshots(ctx context.Context, req *milvuspb.CreateAllSnapshotsRequest) (*milvuspb.CreateAllSnapshotsResponse, error) {
+	return (&milvuspb.UnimplementedMilvusServiceServer{}).CreateAllSnapshots(ctx, req)
+}
+
+func (*MilvusServiceServer) GetCreateAllSnapshotsState(ctx context.Context, req *milvuspb.GetCreateAllSnapshotsStateRequest) (*milvuspb.GetCreateAllSnapshotsStateResponse, error) {
+	return (&milvuspb.UnimplementedMilvusServiceServer{}).GetCreateAllSnapshotsState(ctx, req)
+}
+
 func (s *SnapshotSuite) TestCreateSnapshot() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -567,6 +577,113 @@ func (s *SnapshotSuite) TestSnapshotOptions() {
 
 func TestSnapshot(t *testing.T) {
 	suite.Run(t, new(SnapshotSuite))
+}
+
+func TestCreateAllSnapshots(t *testing.T) {
+	const jobID int64 = 9007199254740993
+	ctx := context.Background()
+	opt := NewCreateAllSnapshotsOption("nightly")
+	require.True(t, proto.Equal(&milvuspb.CreateAllSnapshotsRequest{
+		Base: &commonpb.MsgBase{}, Name: "nightly",
+	}, opt.Request()))
+	opt.WithDescription("all databases").WithCompactionProtectionSeconds(60)
+	client := &Client{}
+	id, err := client.CreateAllSnapshots(ctx, nil)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Zero(t, id)
+	id, err = client.CreateAllSnapshots(ctx, opt)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.Zero(t, id)
+
+	client.service = &snapshotServiceClientStub{}
+	for _, tc := range []struct {
+		name   string
+		resp   *milvuspb.CreateAllSnapshotsResponse
+		rpcErr error
+		wantID int64
+		want   error
+	}{
+		{name: "accepted", resp: &milvuspb.CreateAllSnapshotsResponse{Status: merr.Success(), JobId: jobID}, wantID: jobID},
+		{name: "already active", resp: &milvuspb.CreateAllSnapshotsResponse{Status: merr.Status(merr.ErrParameterInvalid), JobId: jobID}, wantID: jobID, want: merr.ErrParameterInvalid},
+		{name: "uncertain", resp: &milvuspb.CreateAllSnapshotsResponse{Status: merr.Status(merr.ErrServiceInternal), JobId: jobID}, wantID: jobID, want: merr.ErrServiceInternal},
+		{name: "rejected", resp: &milvuspb.CreateAllSnapshotsResponse{Status: merr.Status(merr.ErrParameterInvalid)}, want: merr.ErrParameterInvalid},
+		{name: "transport", rpcErr: context.DeadlineExceeded, want: context.DeadlineExceeded},
+		{name: "missing status", resp: &milvuspb.CreateAllSnapshotsResponse{JobId: jobID}, wantID: jobID, want: merr.ErrServiceInternal},
+		{name: "missing ID", resp: &milvuspb.CreateAllSnapshotsResponse{Status: merr.Success()}, want: merr.ErrServiceInternal},
+		{name: "negative ID", resp: &milvuspb.CreateAllSnapshotsResponse{Status: merr.Success(), JobId: -1}, want: merr.ErrServiceInternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			create := mockey.Mock((*snapshotServiceClientStub).CreateAllSnapshots).To(
+				func(_ *snapshotServiceClientStub, gotCtx context.Context, req *milvuspb.CreateAllSnapshotsRequest, opts ...grpc.CallOption) (*milvuspb.CreateAllSnapshotsResponse, error) {
+					require.Equal(t, ctx, gotCtx)
+					require.Equal(t, []grpc.CallOption{grpc.WaitForReady(true)}, opts)
+					require.NotNil(t, req.GetBase())
+					require.Equal(t, "nightly", req.GetName())
+					require.Equal(t, "all databases", req.GetDescription())
+					require.Equal(t, int64(60), req.GetCompactionProtectionSeconds())
+					return tc.resp, tc.rpcErr
+				}).Build()
+			defer create.UnPatch()
+			id, err := client.CreateAllSnapshots(ctx, opt, grpc.WaitForReady(true))
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, tc.wantID, id)
+		})
+	}
+}
+
+func TestGetCreateAllSnapshotsState(t *testing.T) {
+	const jobID int64 = 9007199254740993
+	ctx := context.Background()
+	opt := NewGetCreateAllSnapshotsStateOption(jobID)
+	client := &Client{}
+	for _, invalid := range []GetCreateAllSnapshotsStateOption{nil, NewGetCreateAllSnapshotsStateOption(0), NewGetCreateAllSnapshotsStateOption(-1)} {
+		info, err := client.GetCreateAllSnapshotsState(ctx, invalid)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.Nil(t, info)
+	}
+	info, err := client.GetCreateAllSnapshotsState(ctx, opt)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.Nil(t, info)
+
+	client.service = &snapshotServiceClientStub{}
+	failed := &milvuspb.BatchSnapshotJobInfo{
+		JobId: jobID, SnapshotName: "nightly", State: milvuspb.BatchSnapshotJobState_BatchSnapshotJobFailed,
+		Progress: 100, Reason: "one collection failed", StartTime: 1700000000000, TimeCost: 1100,
+		TotalCollections: 4, SucceededCollections: 2, SkippedCollections: 1, FailedCollections: 1,
+	}
+	for _, tc := range []struct {
+		name   string
+		resp   *milvuspb.GetCreateAllSnapshotsStateResponse
+		rpcErr error
+		want   error
+	}{
+		{name: "failed job", resp: &milvuspb.GetCreateAllSnapshotsStateResponse{Status: merr.Success(), Info: failed}},
+		{name: "not found", resp: &milvuspb.GetCreateAllSnapshotsStateResponse{Status: merr.Status(merr.ErrParameterInvalid)}, want: merr.ErrParameterInvalid},
+		{name: "transport", rpcErr: context.Canceled, want: context.Canceled},
+		{name: "missing status", resp: &milvuspb.GetCreateAllSnapshotsStateResponse{Info: failed}, want: merr.ErrServiceInternal},
+		{name: "missing info", resp: &milvuspb.GetCreateAllSnapshotsStateResponse{Status: merr.Success()}, want: merr.ErrServiceInternal},
+		{name: "another job", resp: &milvuspb.GetCreateAllSnapshotsStateResponse{Status: merr.Success(), Info: &milvuspb.BatchSnapshotJobInfo{JobId: jobID + 1, State: failed.GetState()}}, want: merr.ErrServiceInternal},
+		{name: "missing state", resp: &milvuspb.GetCreateAllSnapshotsStateResponse{Status: merr.Success(), Info: &milvuspb.BatchSnapshotJobInfo{JobId: jobID}}, want: merr.ErrServiceInternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			get := mockey.Mock((*snapshotServiceClientStub).GetCreateAllSnapshotsState).To(
+				func(_ *snapshotServiceClientStub, gotCtx context.Context, req *milvuspb.GetCreateAllSnapshotsStateRequest, opts ...grpc.CallOption) (*milvuspb.GetCreateAllSnapshotsStateResponse, error) {
+					require.Equal(t, ctx, gotCtx)
+					require.Equal(t, []grpc.CallOption{grpc.WaitForReady(true)}, opts)
+					require.NotNil(t, req.GetBase())
+					require.Equal(t, jobID, req.GetJobId())
+					return tc.resp, tc.rpcErr
+				}).Build()
+			defer get.UnPatch()
+			info, err := client.GetCreateAllSnapshotsState(ctx, opt, grpc.WaitForReady(true))
+			require.ErrorIs(t, err, tc.want)
+			if tc.want != nil {
+				require.Nil(t, info)
+				return
+			}
+			require.True(t, proto.Equal(failed, info))
+		})
+	}
 }
 
 func TestListSnapshotSummaries(t *testing.T) {

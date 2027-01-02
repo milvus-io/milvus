@@ -20,9 +20,11 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -32,8 +34,10 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
+	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -68,30 +72,24 @@ func (s *L0CompactionTaskSuite) SetupSubTest() {
 	s.SetupTest()
 }
 
-func (s *L0CompactionTaskSuite) TestSaveSegmentMetaUsesAtomicDeltalogOperator() {
-	actualDeltaPath := "/tmp/milvus/insert_log/1/10/200/_delta/not-log-id-suffix"
-
-	task := s.generateTestL0Task(datapb.CompactionTaskState_executing)
-	output := []*datapb.CompactionSegment{{
-		SegmentID: 200,
-		Deltalogs: []*datapb.FieldBinlog{{
-			Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: actualDeltaPath, EntriesNum: 3}},
-		}},
-	}}
-	// A legacy/non-manifest destination continues through the compatibility
-	// operator. StorageV3 destinations are committed by meta directly.
-	s.mockMeta.EXPECT().GetSegment(mock.Anything, int64(200)).Return(nil).Once()
-
-	s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, operators ...meta.UpdateOperator) error {
-			s.Len(operators, 5)
-			s.Equal(actualDeltaPath, output[0].GetDeltalogs()[0].GetBinlogs()[0].GetLogPath())
-			s.EqualValues(9001, output[0].GetDeltalogs()[0].GetBinlogs()[0].GetLogID())
-			return nil
-		},
-	).Once()
-
-	s.NoError(task.SaveSegmentMeta(output))
+func TestL0CompactionPublishesDeltalogsAndRetiresInputs(t *testing.T) {
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	for _, segment := range []*datapb.SegmentInfo{
+		{ID: 100, CollectionID: 1, PartitionID: 10, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed},
+		{ID: 200, CollectionID: 1, PartitionID: 10, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed},
+	} {
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(segment)))
+	}
+	task := ctask.NewL0CompactionTask(&datapb.CompactionTask{PlanID: 1, CollectionID: 1, PartitionID: 10, Channel: "ch-1", Type: datapb.CompactionType_Level0DeleteCompaction, InputSegments: []int64{100}}, nil, mt, nil)
+	path := "/tmp/milvus/delta_log/1/10/200/9001"
+	logs := []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: path, EntriesNum: 3}}}}
+	require.NoError(t, task.SaveSegmentMeta([]*datapb.CompactionSegment{{SegmentID: 200, Deltalogs: logs}}))
+	require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 100).GetState())
+	require.True(t, mt.GetSegment(ctx, 100).GetCompacted())
+	require.EqualValues(t, 9001, mt.GetSegment(ctx, 200).GetDeltalogs()[0].GetBinlogs()[0].GetLogID())
+	require.Empty(t, mt.GetSegment(ctx, 200).GetDeltalogs()[0].GetBinlogs()[0].GetLogPath())
 }
 
 func (s *L0CompactionTaskSuite) TestSaveSegmentMetaUpdatesLatestDataViewWithoutVersionAdvance() {
@@ -499,68 +497,6 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		t.QueryTaskOnWorker(cluster)
 	})
 
-	s.Run("test executing with result completed", func() {
-		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
-		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
-		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
-		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
-
-		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().QueryCompaction(t.GetTaskProto().NodeID, mock.Anything).
-			Return(&datapb.CompactionPlanResult{
-				PlanID: t.GetTaskProto().GetPlanID(),
-				State:  datapb.CompactionTaskState_completed,
-			}, nil).Once()
-
-		s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil).Once()
-		s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Times(2)
-		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).Return().Once()
-
-		t.QueryTaskOnWorker(cluster)
-		s.Equal(datapb.CompactionTaskState_completed, t.GetTaskProto().GetState())
-	})
-	s.Run("test executing with result completed save segment meta failed", func() {
-		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
-		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
-		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
-		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
-
-		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().QueryCompaction(t.GetTaskProto().NodeID, mock.Anything).
-			Return(&datapb.CompactionPlanResult{
-				PlanID: t.GetTaskProto().GetPlanID(),
-				State:  datapb.CompactionTaskState_completed,
-			}, nil).Once()
-
-		s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil).Once()
-		s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-			Return(errors.New("mock error")).Once()
-
-		t.QueryTaskOnWorker(cluster)
-		s.Equal(datapb.CompactionTaskState_executing, t.GetTaskProto().GetState())
-	})
-	s.Run("test executing with result completed save compaction meta failed", func() {
-		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
-		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
-		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
-		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
-
-		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().QueryCompaction(t.GetTaskProto().NodeID, mock.Anything).
-			Return(&datapb.CompactionPlanResult{
-				PlanID: t.GetTaskProto().GetPlanID(),
-				State:  datapb.CompactionTaskState_completed,
-			}, nil).Once()
-
-		s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil).Once()
-		s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(errors.New("mock error")).Once()
-
-		t.QueryTaskOnWorker(cluster)
-		s.Equal(datapb.CompactionTaskState_executing, t.GetTaskProto().GetState())
-	})
-
 	s.Run("test executing with result failed", func() {
 		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_executing)
@@ -840,4 +776,79 @@ func (s *L0CompactionTaskSuite) TestSelectFlushedSegment_ForceSelectAllFlag() {
 		s.ElementsMatch([]int64{200, 201}, gotIDs,
 			"with flag on, resolveLatestDeletePos must lift taskPos so segment 201 is included")
 	})
+}
+
+type completedL0Worker struct{ session.Cluster }
+
+func (completedL0Worker) QueryCompaction(_ int64, req *datapb.CompactionStateRequest) (*datapb.CompactionPlanResult, error) {
+	return &datapb.CompactionPlanResult{PlanID: req.PlanID, State: datapb.CompactionTaskState_completed}, nil
+}
+
+func TestL0CompactionWorkerCompletedResult(t *testing.T) {
+	for _, tt := range []struct {
+		name                    string
+		pending                 bool
+		segmentError, taskError error
+		expectedState           datapb.CompactionTaskState
+	}{
+		{"published", false, nil, nil, datapb.CompactionTaskState_completed},
+		{"waiting for snapshot", true, nil, nil, datapb.CompactionTaskState_executing},
+		{"segment write failed", false, merr.ErrServiceUnavailable, nil, datapb.CompactionTaskState_executing},
+		{"task write failed", false, nil, merr.ErrServiceUnavailable, datapb.CompactionTaskState_executing},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			mt, err := meta.NewMemoryMeta(t)
+			require.NoError(t, err)
+			require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 100, CollectionID: 1, PartitionID: 10, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed})))
+			if tt.pending {
+				sm := snapshot.CreateTestSnapshotMetaLoaded(t)
+				sm.SetSnapshotPending(1)
+				mt.CompactionProtection = sm
+			}
+			if tt.segmentError != nil || tt.taskError != nil {
+				var updateMocker *mockey.Mocker
+				updateMocker = mockey.Mock((*datacoordkv.Catalog).Update).To(func(c *datacoordkv.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+					for _, a := range actions {
+						if tt.segmentError != nil {
+							if _, ok := a.Entry.(*datapb.SegmentInfo); ok {
+								return tt.segmentError
+							}
+						}
+						if tt.taskError != nil {
+							if _, ok := a.Entry.(*datapb.CompactionTask); ok {
+								return tt.taskError
+							}
+						}
+					}
+					updateMocker.UnPatch()
+					defer updateMocker.Patch()
+					return c.Update(ctx, actions...)
+				}).Build()
+				defer updateMocker.UnPatch()
+			}
+			cluster := completedL0Worker{}
+			task := ctask.NewL0CompactionTask(&datapb.CompactionTask{PlanID: 1, TriggerID: 1, NodeID: 100, CollectionID: 1, PartitionID: 10, Channel: "ch-1", State: datapb.CompactionTaskState_executing, Type: datapb.CompactionType_Level0DeleteCompaction, InputSegments: []int64{100}}, nil, mt, ctask.NewCompactionTaskMetaOverCatalog(mt.Catalog))
+			task.QueryTaskOnWorker(cluster)
+			require.Equal(t, tt.expectedState, task.GetTaskProto().GetState())
+		})
+	}
+}
+
+func TestL0CompactionRetainsWorkerPathUntilPublication(t *testing.T) {
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	task := ctask.NewL0CompactionTask(&datapb.CompactionTask{CollectionID: 1, Type: datapb.CompactionType_Level0DeleteCompaction, InputSegments: []int64{100}}, nil, mt, nil)
+	path := "/tmp/milvus/insert_log/1/10/200/_delta/not-log-id-suffix"
+	output := []*datapb.CompactionSegment{{SegmentID: 200, Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: path, EntriesNum: 3}}}}}}
+	publish := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).To(func(_ *meta.Meta, _ context.Context, ops ...meta.UpdateOperator) error {
+		require.NotEmpty(t, ops)
+		log := output[0].GetDeltalogs()[0].GetBinlogs()[0]
+		require.EqualValues(t, 9001, log.GetLogID())
+		require.Equal(t, path, log.GetLogPath())
+		return nil
+	}).Build()
+	defer publish.UnPatch()
+	require.NoError(t, task.SaveSegmentMeta(output))
+	require.Equal(t, 1, publish.Times())
 }

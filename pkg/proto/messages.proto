@@ -79,6 +79,7 @@ enum MessageType {
     SwitchShardSplit             = 54;
     RetireSplitSource            = 55;
     Update                       = 56;
+    CreateAllSnapshots           = 57;
 
     // AlterWAL is used to alter the wal configuration to the current cluster.
     AlterWAL             = 700;
@@ -1216,4 +1217,35 @@ message RemoveFileResourceMessageHeader {}
 message RemoveFileResourceMessageBody {
     int64 resource_id = 1;
     string name = 2;
+}
+
+message CreateAllSnapshotsMessageHeader {
+    reserved 1, 2, 3;
+    int64 job_id = 4;
+}
+
+message CreateAllSnapshotsMessageBody {
+    reserved 1;
+    // Empty for local FastAck. A replicated PChannel barrier carries the
+    // admission decision. Subsequent CChannel-only messages carry one page.
+    string name = 2;
+    string description = 3;
+    int64 compaction_protection_seconds = 4;
+    int64 total_collections = 5;
+    repeated int64 excluded_restore_ids = 6;
+    uint64 deadline_time = 7;
+    BatchSnapshotChunk chunk = 8;
+}
+
+message BatchSnapshotChunk {
+    int64 expected_cursor = 1;
+    int64 next_cursor = 2;
+    // Sorted collection IDs. Generation i is first_snapshot_id + i.
+    repeated int64 collection_ids = 3;
+    int64 first_snapshot_id = 4;
+    int64 skipped = 5;
+    int64 failed = 6;
+    string reason = 7;
+    bool last = 8;
+    bool timed_out = 9;
 }

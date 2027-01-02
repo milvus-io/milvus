@@ -3324,6 +3324,20 @@ func TestWALReplicaReadAheadBuffer(t *testing.T) {
 	}
 }
 
+func TestSnapshotBatchCreateConcurrencyConfig(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	concurrency := &params.DataCoordCfg.SnapshotBatchCreateConcurrency
+
+	assert.Equal(t, "dataCoord.snapshot.batchCreateConcurrency", concurrency.Key)
+	assert.Equal(t, "16", concurrency.DefaultValue)
+	assert.Equal(t, int64(16), concurrency.GetAsInt64())
+	params.Save(concurrency.Key, "8")
+	assert.Equal(t, int64(8), concurrency.GetAsInt64())
+	params.Save(concurrency.Key, "0")
+	assert.Equal(t, int64(16), concurrency.GetAsInt64())
+}
+
 func TestSnapshotInlineV3MetadataConfig(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))
@@ -3343,7 +3357,7 @@ func TestSmallSnapshotConfigRegistrationAndRefresh(t *testing.T) {
 	}{
 		{&params.DataCoordCfg.SnapshotEnableSmallSnapshotOptimize, "dataCoord.snapshot.enableSmallSnapshotOptimize", "false", "true"},
 		{&params.DataCoordCfg.SnapshotSmallSnapshotMaxBytes, "dataCoord.snapshot.smallSnapshotMaxBytes", "524288", "1048576"},
-		{&params.DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes, "dataCoord.snapshot.smallSnapshotMaxTotalBytes", "0", "8388608"},
+		{&params.DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes, "dataCoord.snapshot.smallSnapshotMaxTotalBytes", "268435456", "8388608"},
 		{&params.DataCoordCfg.SnapshotMaterializeOnDescribe, "dataCoord.snapshot.materializeOnDescribe", "false", "true"},
 	}
 	for _, test := range cases {
@@ -3361,7 +3375,7 @@ func TestSmallSnapshotByteLimitsRejectInvalidDynamicValues(t *testing.T) {
 	maxBytes := &params.DataCoordCfg.SnapshotSmallSnapshotMaxBytes
 	maxTotalBytes := &params.DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes
 	require.Equal(t, int64(524288), maxBytes.GetAsInt64())
-	require.Zero(t, maxTotalBytes.GetAsInt64())
+	require.Equal(t, int64(268435456), maxTotalBytes.GetAsInt64())
 
 	for _, invalid := range []string{"invalid", "-1", "9223372036854775808"} {
 		require.NoError(t, params.Save(maxBytes.Key, invalid))
@@ -3369,10 +3383,43 @@ func TestSmallSnapshotByteLimitsRejectInvalidDynamicValues(t *testing.T) {
 	}
 	for _, invalid := range []string{"invalid", "-1", "9223372036854775808"} {
 		require.NoError(t, params.Save(maxTotalBytes.Key, invalid))
-		assert.Zero(t, maxTotalBytes.GetAsInt64(), "invalid logical byte budget %q must remain unlimited", invalid)
+		assert.Equal(t, int64(268435456), maxTotalBytes.GetAsInt64(), "invalid logical byte budget %q must fall back to default", invalid)
 	}
 	require.NoError(t, params.Save(maxBytes.Key, "0"))
 	assert.Zero(t, maxBytes.GetAsInt64(), "zero payload limit disables inline eligibility")
+	require.NoError(t, params.Save(maxTotalBytes.Key, "0"))
+	assert.Zero(t, maxTotalBytes.GetAsInt64(), "explicit zero logical byte budget means unlimited")
 	require.NoError(t, params.Save(maxTotalBytes.Key, "1048576"))
 	assert.Equal(t, int64(1048576), maxTotalBytes.GetAsInt64())
+}
+
+func TestBatchCreateSnapshotParamsRejectInvalidDynamicValues(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+
+	require.False(t, params.DataCoordCfg.SnapshotBatchCreateEnabled.GetAsBool())
+	require.NoError(t, params.Save(params.DataCoordCfg.SnapshotBatchCreateEnabled.Key, "true"))
+	assert.True(t, params.DataCoordCfg.SnapshotBatchCreateEnabled.GetAsBool())
+
+	concurrency := &params.DataCoordCfg.SnapshotBatchCreateConcurrency
+	for _, bad := range []string{"invalid", "-1", "0"} {
+		require.NoError(t, params.Save(concurrency.Key, bad))
+		assert.Equal(t, 16, concurrency.GetAsInt())
+	}
+
+	const maxSeconds = math.MaxInt64 / int64(time.Second)
+	timeout := &params.DataCoordCfg.SnapshotBatchCreateJobTimeout
+	retention := &params.DataCoordCfg.SnapshotBatchCreateJobRetention
+	for _, item := range []*ParamItem{timeout, retention} {
+		for _, bad := range []string{"invalid", "-1", strconv.FormatInt(maxSeconds+1, 10)} {
+			require.NoError(t, params.Save(item.Key, bad))
+			assert.Equal(t, item.DefaultValue, item.GetValue(), "%s = %s", item.Key, bad)
+		}
+		require.NoError(t, params.Save(item.Key, strconv.FormatInt(maxSeconds, 10)))
+		assert.Equal(t, time.Duration(maxSeconds)*time.Second, item.GetAsDuration(time.Second))
+	}
+	require.NoError(t, params.Save(timeout.Key, "0"))
+	assert.Equal(t, time.Hour, timeout.GetAsDuration(time.Second))
+	require.NoError(t, params.Save(retention.Key, "0"))
+	assert.Zero(t, retention.GetAsDuration(time.Second), "zero retention is valid for immediate cleanup")
 }

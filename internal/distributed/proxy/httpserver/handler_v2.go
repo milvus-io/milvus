@@ -242,9 +242,11 @@ var routeToMethod = map[string]string{ //nolint:gosec // not credentials, just a
 	"/v2/vectordb/jobs/snapshot/restore_external":    "RestoreExternalSnapshot",
 	"/v2/vectordb/jobs/snapshot/export":              "ExportSnapshot",
 	"/v2/vectordb/jobs/snapshot/export/describe":     "GetExportSnapshotState",
+	"/v2/vectordb/jobs/snapshot/describe_create_all": "GetCreateAllSnapshotsState",
 	"/v2/vectordb/jobs/snapshot/describe":            "GetRestoreSnapshotState",
 	"/v2/vectordb/jobs/snapshot/list":                "ListRestoreSnapshotJobs",
 	"/v2/vectordb/snapshots/create":                  "CreateSnapshot",
+	"/v2/vectordb/snapshots/create_all":              "CreateAllSnapshots",
 	"/v2/vectordb/snapshots/drop":                    "DropSnapshot",
 	"/v2/vectordb/snapshots/list":                    "ListSnapshots",
 	"/v2/vectordb/snapshots/describe":                "DescribeSnapshot",
@@ -432,9 +434,11 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 	router.POST(SnapshotJobCategory+RestoreExternalAction, timeoutMiddleware(wrapperPost(func() any { return &RestoreExternalSnapshotReq{} }, wrapperTraceLog(h.restoreExternalSnapshot))))
 	router.POST(SnapshotJobCategory+ExportAction, timeoutMiddleware(wrapperPost(func() any { return &ExportSnapshotReq{} }, wrapperTraceLog(h.exportSnapshot))))
 	router.POST(SnapshotJobCategory+DescribeExportAction, timeoutMiddleware(wrapperPost(func() any { return &JobIDReq{} }, wrapperTraceLog(h.getExportSnapshotState))))
+	router.POST(SnapshotJobCategory+DescribeCreateAllAction, timeoutMiddleware(wrapperPost(func() any { return &GetCreateAllSnapshotsStateReq{} }, wrapperTraceLog(h.getCreateAllSnapshotsState))))
 	router.POST(SnapshotJobCategory+DescribeAction, timeoutMiddleware(wrapperPost(func() any { return &JobIDReq{} }, wrapperTraceLog(h.getRestoreSnapshotState))))
 	router.POST(SnapshotJobCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &OptionalCollectionNameReq{} }, wrapperTraceLog(h.listRestoreSnapshotJobs))))
 	router.POST(SnapshotCategory+CreateAction, timeoutMiddleware(wrapperPost(func() any { return &CreateSnapshotReq{} }, wrapperTraceLog(h.createSnapshot))))
+	router.POST(SnapshotCategory+CreateAllAction, timeoutMiddleware(wrapperPost(func() any { return &CreateAllSnapshotsReq{} }, wrapperTraceLog(h.createAllSnapshots))))
 	router.POST(SnapshotCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &SnapshotReq{} }, wrapperTraceLog(h.dropSnapshot))))
 	router.POST(SnapshotCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.listSnapshots))))
 	router.POST(SnapshotCategory+DescribeAction, timeoutMiddleware(wrapperPost(func() any { return &SnapshotReq{} }, wrapperTraceLog(h.describeSnapshot))))
@@ -905,11 +909,20 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 			// to the REST access log. Not for a call whose failure the handler
 			// tolerates: the request may still succeed, and its access log
 			// line must not carry the error type of that call.
-			ginCtx.Set(ContextErrorType, merr.GetErrorType(err).String())
-			HTTPAbortReturn(ginCtx, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+			abortRESTProxyError(ginCtx, response, err)
 		}
 	}
 	return response, err
+}
+
+func abortRESTProxyError(c *gin.Context, response any, err error) {
+	c.Set(ContextErrorType, merr.GetErrorType(err).String())
+	body := gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()}
+	// Duplicate or uncertain batch submissions can still identify a durable job.
+	if batch, ok := response.(*milvuspb.CreateAllSnapshotsResponse); ok && batch.GetJobId() > 0 {
+		body[HTTPReturnData] = gin.H{"jobId": batchSnapshotJobID(c, batch.GetJobId())}
+	}
+	HTTPAbortReturn(c, http.StatusOK, body)
 }
 
 func (h *HandlersV2) hasCollection(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {

@@ -47,6 +47,79 @@ func (h *HandlersV2) createSnapshot(ctx context.Context, c *gin.Context, anyReq 
 	return resp, err
 }
 
+func batchSnapshotJobID(c *gin.Context, id int64) any {
+	allowInt64, _ := strconv.ParseBool(c.Request.Header.Get(HTTPHeaderAllowInt64))
+	return formatRESTInt64(id, allowInt64)
+}
+
+func (h *HandlersV2) createAllSnapshots(ctx context.Context, c *gin.Context, anyReq any, _ string) (any, error) {
+	httpReq := anyReq.(*CreateAllSnapshotsReq)
+	req := &milvuspb.CreateAllSnapshotsRequest{
+		Name:                        httpReq.SnapshotName,
+		Description:                 httpReq.Description,
+		CompactionProtectionSeconds: httpReq.CompactionProtectionSeconds,
+	}
+	c.Set(ContextRequest, req)
+	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/CreateAllSnapshots", true, h.proxy, func(reqCtx context.Context, req any) (any, error) {
+		return h.proxy.CreateAllSnapshots(reqCtx, req.(*milvuspb.CreateAllSnapshotsRequest))
+	})
+	if err != nil {
+		return resp, err
+	}
+	result, _ := resp.(*milvuspb.CreateAllSnapshotsResponse)
+	if result.GetStatus() == nil || result.GetJobId() <= 0 {
+		err := merr.WrapErrServiceInternalMsg("incomplete CreateAllSnapshots response")
+		abortRESTProxyError(c, resp, err)
+		return nil, err
+	}
+	HTTPReturn(c, http.StatusOK, gin.H{
+		HTTPReturnCode: merr.Code(nil),
+		HTTPReturnData: gin.H{"jobId": batchSnapshotJobID(c, result.GetJobId())},
+	})
+	return resp, nil
+}
+
+func (h *HandlersV2) getCreateAllSnapshotsState(ctx context.Context, c *gin.Context, anyReq any, _ string) (any, error) {
+	jobID, err := anyReq.(*GetCreateAllSnapshotsStateReq).JobID.Int64()
+	if err != nil || jobID <= 0 {
+		paramErr := merr.WrapErrParameterInvalidMsg("jobId must be a positive int64")
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(paramErr), HTTPReturnMessage: paramErr.Error()})
+		return nil, paramErr
+	}
+	req := &milvuspb.GetCreateAllSnapshotsStateRequest{JobId: jobID}
+	c.Set(ContextRequest, req)
+	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/GetCreateAllSnapshotsState", true, h.proxy, func(reqCtx context.Context, req any) (any, error) {
+		return h.proxy.GetCreateAllSnapshotsState(reqCtx, req.(*milvuspb.GetCreateAllSnapshotsStateRequest))
+	})
+	if err != nil {
+		return resp, err
+	}
+	result, _ := resp.(*milvuspb.GetCreateAllSnapshotsStateResponse)
+	info := result.GetInfo()
+	if result.GetStatus() == nil || info.GetJobId() != jobID || info.GetState() == milvuspb.BatchSnapshotJobState_BatchSnapshotJobNone {
+		err := merr.WrapErrServiceInternalMsg("invalid GetCreateAllSnapshotsState response")
+		abortRESTProxyError(c, resp, err)
+		return nil, err
+	}
+	HTTPReturn(c, http.StatusOK, gin.H{
+		HTTPReturnCode: merr.Code(nil),
+		HTTPReturnData: gin.H{
+			"jobId":                batchSnapshotJobID(c, info.GetJobId()),
+			"snapshotName":         info.GetSnapshotName(),
+			"state":                info.GetState().String(),
+			"progress":             info.GetProgress(),
+			"reason":               info.GetReason(),
+			"startTime":            info.GetStartTime(),
+			"timeCost":             info.GetTimeCost(),
+			"totalCollections":     info.GetTotalCollections(),
+			"succeededCollections": info.GetSucceededCollections(),
+			"skippedCollections":   info.GetSkippedCollections(),
+			"failedCollections":    info.GetFailedCollections(),
+		},
+	})
+	return resp, nil
+}
+
 func (h *HandlersV2) dropSnapshot(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	httpReq := anyReq.(*SnapshotReq)
 	req := &milvuspb.DropSnapshotRequest{

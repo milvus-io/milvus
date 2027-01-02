@@ -24,8 +24,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
 
@@ -644,20 +646,36 @@ func (s *ClusteringCompactionTaskSuite) TestExecutingState() {
 	s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
 }
 
+func (s *ClusteringCompactionTaskSuite) newIndexingTask() *ClusteringCompactionTask {
+	s.T().Helper()
+	task := s.generateBasicTask(false)
+	plan := task.GetTaskProto()
+	add := func(ids []int64, output bool) {
+		s.T().Helper()
+		for _, id := range ids {
+			s.Require().NoError(s.meta.AddSegment(s.T().Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: id, CollectionID: plan.GetCollectionID(), PartitionID: plan.GetPartitionID(),
+				InsertChannel: plan.GetChannel(), State: commonpb.SegmentState_Flushed, NumOfRows: 10,
+				CreatedByCompaction: output, IsInvisible: output,
+			})))
+		}
+	}
+	add(plan.GetInputSegments(), false)
+	add(plan.GetResultSegments(), true)
+	s.Require().NoError(task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_indexing)))
+	return task
+}
+
 func (s *ClusteringCompactionTaskSuite) TestProcessIndexingState() {
 	setSegmentChangeTestParam(s.T(), &Params.DataCoordCfg.SegmentChangeEnabled, "false")
 	s.Run("collection has no index", func() {
-		task := s.generateBasicTask(false)
-		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_indexing))
+		task := s.newIndexingTask()
 		s.True(task.Process())
 		s.Equal(datapb.CompactionTaskState_completed, task.GetTaskProto().GetState())
 	})
 
 	s.Run("collection has index, segment is not indexed", func() {
-		task := s.generateBasicTask(false)
-		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_indexing))
-
-		task.UpdateAndSaveTaskMeta(setResultSegments([]int64{10, 11}))
+		task := s.newIndexingTask()
 		err := s.dm.indexMeta.CreateIndex(context.TODO(), &model.Index{
 			CollectionID: 1,
 			FieldID:      3,
@@ -670,8 +688,7 @@ func (s *ClusteringCompactionTaskSuite) TestProcessIndexingState() {
 	})
 
 	s.Run("collection has index, segment indexed", func() {
-		task := s.generateBasicTask(false)
-		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_indexing))
+		task := s.newIndexingTask()
 		err := s.dm.indexMeta.CreateIndex(context.TODO(), &model.Index{
 			CollectionID: 1,
 			FieldID:      3,
@@ -695,6 +712,31 @@ func (s *ClusteringCompactionTaskSuite) TestProcessIndexingState() {
 		s.True(task.Process())
 		s.Equal(datapb.CompactionTaskState_completed, task.GetTaskProto().GetState())
 	})
+}
+
+func (s *ClusteringCompactionTaskSuite) TestCleanupPreservesSurvivingClusteringOutput() {
+	setSegmentChangeTestParam(s.T(), &Params.DataCoordCfg.SegmentChangeEnabled, "false")
+	task := s.newIndexingTask()
+	ctx := s.T().Context()
+	plan := task.GetTaskProto()
+	first, second := plan.GetResultSegments()[0], plan.GetResultSegments()[1]
+	s.Require().NoError(s.meta.UpdateSegmentsInfo(ctx,
+		meta.SetSegmentIsInvisible(first, false),
+		meta.UpdateSegmentPartitionStatsVersionOperator(first, plan.GetPlanID()),
+		meta.UpdateStatusOperator(second, commonpb.SegmentState_Dropped)))
+
+	s.Require().True(task.Process())
+	s.Require().Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
+	s.Require().True(task.Clean())
+	s.Equal(datapb.CompactionTaskState_cleaned, task.GetTaskProto().GetState())
+	s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetTerminalState())
+	for _, id := range plan.GetInputSegments() {
+		s.Equal(commonpb.SegmentState_Dropped, s.meta.GetSegment(ctx, id).GetState())
+	}
+	s.Equal(commonpb.SegmentState_Flushed, s.meta.GetSegment(ctx, first).GetState())
+	s.Equal(plan.GetPlanID(), s.meta.GetSegment(ctx, first).GetPartitionStatsVersion())
+	s.True(s.meta.GetSegment(ctx, second).GetIsInvisible())
+	s.Empty(s.dm.partitionStatsMeta.ListAllPartitionStatsInfos())
 }
 
 func (s *ClusteringCompactionTaskSuite) TestProcessAnalyzingState() {
@@ -775,8 +817,8 @@ func (s *ClusteringCompactionTaskSuite) TestProcessAnalyzingState() {
 // fix: https://github.com/milvus-io/milvus/issues/35110
 func (s *ClusteringCompactionTaskSuite) TestCompleteTask() {
 	setSegmentChangeTestParam(s.T(), &Params.DataCoordCfg.SegmentChangeEnabled, "false")
-	task := s.generateBasicTask(false)
-	task.completeTask()
+	task := s.newIndexingTask()
+	s.Require().NoError(task.completeTask())
 	partitionStats := s.dm.partitionStatsMeta.GetPartitionStats(task.GetTaskProto().GetCollectionID(), task.GetTaskProto().GetPartitionID(), task.GetTaskProto().GetChannel(), task.GetTaskProto().GetPlanID())
 	s.True(partitionStats.GetCommitTime() > time.Now().Add(-2*time.Second).Unix())
 }
@@ -1231,8 +1273,7 @@ func (s *ClusteringCompactionTaskSuite) TestProcessIndexingWaitsForJSONCastSchem
 	setSegmentChangeTestParam(s.T(), &Params.DataCoordCfg.SegmentChangeEnabled, "false")
 	for _, fieldType := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_JSON} {
 		s.Run(fieldType.String(), func() {
-			task := s.generateBasicTask(false)
-			s.Require().NoError(task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_indexing)))
+			task := s.newIndexingTask()
 			s.Require().NoError(s.dm.indexMeta.CreateIndex(context.Background(), &model.Index{
 				CollectionID: 1, FieldID: 3, IndexID: 3, IndexName: "candidate",
 				IndexParams: []*commonpb.KeyValuePair{
@@ -1257,4 +1298,301 @@ func (s *ClusteringCompactionTaskSuite) TestProcessIndexingWaitsForJSONCastSchem
 			s.Equal(datapb.CompactionTaskState_completed, task.GetTaskProto().GetState())
 		})
 	}
+}
+
+func TestClusteringCompactionTask_RetryOnErrorIgnoresCompactionBlocked(t *testing.T) {
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	prot := &stubSnapshotCompactionProtection{
+		collectionBlocked: true,
+		protectedSegments: map[int64]bool{101: true},
+	}
+	mt.CompactionProtection = prot
+	require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:            101,
+			CollectionID:  10,
+			PartitionID:   1,
+			InsertChannel: "ch-1",
+			Level:         datapb.SegmentLevel_L1,
+			State:         commonpb.SegmentState_Flushed,
+		},
+	}))
+	taskMeta := NewCompactionTaskMetaOverCatalog(mt.Catalog)
+	task := NewClusteringCompactionTask(&datapb.CompactionTask{
+		PlanID:        77,
+		TriggerID:     1,
+		CollectionID:  10,
+		PartitionID:   1,
+		Channel:       "ch-1",
+		Type:          datapb.CompactionType_ClusteringCompaction,
+		State:         datapb.CompactionTaskState_indexing,
+		InputSegments: []int64{101},
+	}, nil, mt, taskMeta, nil, nil, nil, nil, nil, nil, nil)
+	require.NoError(t, taskMeta.SaveCompactionTask(ctx, task.GetTaskProto()))
+
+	transientErr := mt.ValidateSegmentStateBeforeCompleteCompactionMutation(task.GetTaskProto())
+	require.True(t, meta.IsTransientSnapshotCompactionBlock(transientErr))
+	require.False(t, meta.IsSnapshotSegmentProtected(transientErr))
+	for i := 0; i < 5; i++ {
+		task.retryOnError(transientErr)
+	}
+	require.Equal(t, datapb.CompactionTaskState_indexing, task.GetTaskProto().GetState())
+	require.Zero(t, task.GetTaskProto().GetRetryTimes())
+	require.Empty(t, task.GetTaskProto().GetFailReason())
+
+	// Long-lived committed snapshot segment TTL must fail the task immediately
+	// instead of keeping channel/slot exclusions pinned until TTL expires.
+	prot.collectionBlocked = false
+	ttlErr := mt.ValidateSegmentStateBeforeCompleteCompactionMutation(task.GetTaskProto())
+	require.ErrorIs(t, ttlErr, merr.ErrCompactionBlocked)
+	require.True(t, meta.IsSnapshotSegmentProtected(ttlErr))
+	require.False(t, meta.IsTransientSnapshotCompactionBlock(ttlErr))
+	task.retryOnError(ttlErr)
+	require.Equal(t, datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
+	require.NotEmpty(t, task.GetTaskProto().GetFailReason())
+}
+
+type stubClusteringHandler struct {
+	meta.Handler
+}
+
+func (stubClusteringHandler) GetCollection(_ context.Context, collectionID int64) (*meta.CollectionInfo, error) {
+	return &meta.CollectionInfo{ID: collectionID}, nil
+}
+
+func TestClusteringCompactionTask_PartialDirectPublishSurvivesCleanupAndRestart(t *testing.T) {
+	t.Run("second_chunk_fails_then_cleanup_finishes_publish_and_reload_intact", func(t *testing.T) {
+		ctx := t.Context()
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		for _, seg := range []*datapb.SegmentInfo{
+			{ID: 100, CollectionID: 10, PartitionID: 1, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed},
+			{ID: 101, CollectionID: 10, PartitionID: 1, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed},
+			{ID: 200, CollectionID: 10, PartitionID: 1, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed, CreatedByCompaction: true, IsInvisible: true},
+		} {
+			require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(seg)))
+		}
+		psMeta, err := partitionstats.NewPartitionStatsMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
+		taskMeta := NewCompactionTaskMetaOverCatalog(mt.Catalog)
+		indexMeta := index.NewSegmentIndexMeta(mt.Catalog)
+		cTask := NewClusteringCompactionTask(&datapb.CompactionTask{
+			PlanID:             99,
+			TriggerID:          1,
+			CollectionID:       10,
+			PartitionID:        1,
+			Channel:            "ch-1",
+			Type:               datapb.CompactionType_ClusteringCompaction,
+			State:              datapb.CompactionTaskState_indexing,
+			ClusteringKeyField: &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+			InputSegments:      []int64{100, 101},
+			ResultSegments:     []int64{200},
+		}, nil, mt, taskMeta, indexMeta, nil, psMeta, nil, stubClusteringHandler{}, nil, nil)
+		require.NoError(t, taskMeta.SaveCompactionTask(ctx, cTask.GetTaskProto()))
+
+		// Inject a chunked AlterSegments failure: first chunk persists visible
+		// output 200 and dropped input 100, second chunk (input 101) fails with
+		// non-retryable ErrIoFailed.
+		var origAlter func(context.Context, metastore.GenericCatalog, []*datapb.SegmentInfo, ...metastore.BinlogsIncrement) error
+		failedOnce := false
+		alterPatch := mockey.Mock(metastore.AlterSegments).Origin(&origAlter).To(
+			func(callCtx context.Context, cat metastore.GenericCatalog, segs []*datapb.SegmentInfo, binlogs ...metastore.BinlogsIncrement) error {
+				if !failedOnce && len(segs) == 3 {
+					failedOnce = true
+					require.NoError(t, origAlter(callCtx, cat, segs[:2], binlogs...))
+					return merr.WrapErrIoFailedReason("second chunk etcd failure")
+				}
+				return origAlter(callCtx, cat, segs, binlogs...)
+			}).Build()
+		defer alterPatch.UnPatch()
+
+		// Process must NOT fail the task into output-dropping cleanup on partial write.
+		require.False(t, cTask.Process())
+		require.Equal(t, datapb.CompactionTaskState_indexing, cTask.GetTaskProto().GetState())
+		require.Zero(t, cTask.GetTaskProto().GetRetryTimes())
+
+		mt.CompactionProtection = &stubSnapshotCompactionProtection{protectedSegments: map[int64]bool{101: true}}
+		require.NoError(t, cTask.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason("forced")))
+		require.NoError(t, cTask.doClean())
+		require.Equal(t, datapb.CompactionTaskState_cleaned, cTask.GetTaskProto().GetState())
+
+		// Reload persisted segments from catalog to simulate DataCoord restart:
+		// data must be intact and appear exactly once (output 200 visible, 100 & 101 dropped).
+		persisted, err := metastore.ListValues[*datapb.SegmentInfo](ctx, mt.Catalog, metastore.SegmentType, []string{"10", "1"})
+		require.NoError(t, err)
+		byID := make(map[int64]*datapb.SegmentInfo, len(persisted))
+		for _, seg := range persisted {
+			byID[seg.GetID()] = seg
+		}
+		require.Equal(t, commonpb.SegmentState_Dropped, byID[100].GetState())
+		require.Equal(t, commonpb.SegmentState_Dropped, byID[101].GetState())
+		require.Equal(t, commonpb.SegmentState_Flushed, byID[200].GetState())
+		require.False(t, byID[200].GetIsInvisible())
+		require.EqualValues(t, 99, byID[200].GetPartitionStatsVersion())
+	})
+
+	t.Run("lost_response_after_full_commit_completes_without_dropping_outputs", func(t *testing.T) {
+		ctx := t.Context()
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		for _, seg := range []*datapb.SegmentInfo{
+			{ID: 100, CollectionID: 10, PartitionID: 1, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed},
+			{ID: 200, CollectionID: 10, PartitionID: 1, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed, CreatedByCompaction: true, IsInvisible: true},
+		} {
+			require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(seg)))
+		}
+		psMeta, err := partitionstats.NewPartitionStatsMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
+		taskMeta := NewCompactionTaskMetaOverCatalog(mt.Catalog)
+		indexMeta := index.NewSegmentIndexMeta(mt.Catalog)
+		cTask := NewClusteringCompactionTask(&datapb.CompactionTask{
+			PlanID:             100,
+			TriggerID:          1,
+			CollectionID:       10,
+			PartitionID:        1,
+			Channel:            "ch-1",
+			Type:               datapb.CompactionType_ClusteringCompaction,
+			State:              datapb.CompactionTaskState_indexing,
+			ClusteringKeyField: &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+			InputSegments:      []int64{100},
+			ResultSegments:     []int64{200},
+		}, nil, mt, taskMeta, indexMeta, nil, psMeta, nil, stubClusteringHandler{}, nil, nil)
+		require.NoError(t, taskMeta.SaveCompactionTask(ctx, cTask.GetTaskProto()))
+
+		var origAlter func(context.Context, metastore.GenericCatalog, []*datapb.SegmentInfo, ...metastore.BinlogsIncrement) error
+		alterPatch := mockey.Mock(metastore.AlterSegments).Origin(&origAlter).To(
+			func(callCtx context.Context, cat metastore.GenericCatalog, segs []*datapb.SegmentInfo, binlogs ...metastore.BinlogsIncrement) error {
+				require.NoError(t, origAlter(callCtx, cat, segs, binlogs...))
+				return merr.WrapErrIoFailedReason("response lost after commit")
+			}).Build()
+		defer alterPatch.UnPatch()
+
+		require.True(t, cTask.Process())
+		require.Equal(t, datapb.CompactionTaskState_completed, cTask.GetTaskProto().GetState())
+
+		persisted, err := metastore.ListValues[*datapb.SegmentInfo](ctx, mt.Catalog, metastore.SegmentType, []string{"10", "1"})
+		require.NoError(t, err)
+		byID := make(map[int64]*datapb.SegmentInfo, len(persisted))
+		for _, seg := range persisted {
+			byID[seg.GetID()] = seg
+		}
+		require.Equal(t, commonpb.SegmentState_Dropped, byID[100].GetState())
+		require.Equal(t, commonpb.SegmentState_Flushed, byID[200].GetState())
+		require.False(t, byID[200].GetIsInvisible())
+		require.EqualValues(t, 100, byID[200].GetPartitionStatsVersion())
+	})
+
+	t.Run("cleanup_refuses_to_drop_outputs_when_durable_check_fails", func(t *testing.T) {
+		ctx := t.Context()
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		for _, seg := range []*datapb.SegmentInfo{
+			{ID: 100, CollectionID: 10, PartitionID: 1, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed},
+			{ID: 200, CollectionID: 10, PartitionID: 1, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed, CreatedByCompaction: true, IsInvisible: true},
+		} {
+			require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(seg)))
+		}
+		taskMeta := NewCompactionTaskMetaOverCatalog(mt.Catalog)
+		cTask := NewClusteringCompactionTask(&datapb.CompactionTask{
+			PlanID:             101,
+			TriggerID:          1,
+			CollectionID:       10,
+			PartitionID:        1,
+			Channel:            "ch-1",
+			Type:               datapb.CompactionType_ClusteringCompaction,
+			State:              datapb.CompactionTaskState_failed,
+			ClusteringKeyField: &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+			InputSegments:      []int64{100},
+			ResultSegments:     []int64{200},
+		}, nil, mt, taskMeta, nil, nil, nil, nil, nil, nil, nil)
+		require.NoError(t, taskMeta.SaveCompactionTask(ctx, cTask.GetTaskProto()))
+
+		listPatch := mockey.Mock(metastore.ListValues[*datapb.SegmentInfo]).Return(nil, merr.ErrServiceUnavailable).Build()
+		defer listPatch.UnPatch()
+
+		require.ErrorIs(t, cTask.doClean(), merr.ErrServiceUnavailable)
+		require.Equal(t, datapb.CompactionTaskState_failed, cTask.GetTaskProto().GetState())
+		require.Equal(t, commonpb.SegmentState_Flushed, mt.GetSegment(ctx, 200).GetState(), "output segment must not be dropped when durable state cannot be verified")
+	})
+}
+
+func TestClusteringCompactionTask_QueryTaskOnWorkerSnapshotBarrierVsLongLivedTTL(t *testing.T) {
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	prot := &stubSnapshotCompactionProtection{
+		collectionBlocked: true,
+		protectedSegments: map[int64]bool{101: true},
+	}
+	mt.CompactionProtection = prot
+	require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:            101,
+			CollectionID:  10,
+			PartitionID:   1,
+			InsertChannel: "ch-1",
+			Level:         datapb.SegmentLevel_L1,
+			State:         commonpb.SegmentState_Flushed,
+		},
+	}))
+	taskMeta := NewCompactionTaskMetaOverCatalog(mt.Catalog)
+	cTask := NewClusteringCompactionTask(&datapb.CompactionTask{
+		PlanID:        902,
+		TriggerID:     1,
+		CollectionID:  10,
+		PartitionID:   1,
+		Channel:       "ch-1",
+		Type:          datapb.CompactionType_ClusteringCompaction,
+		State:         datapb.CompactionTaskState_executing,
+		NodeID:        11,
+		InputSegments: []int64{101},
+	}, nil, mt, taskMeta, nil, nil, nil, nil, nil, nil, nil)
+	require.NoError(t, taskMeta.SaveCompactionTask(ctx, cTask.GetTaskProto()))
+
+	cluster := &mockSnapshotCluster{}
+	queryPatch := mockey.Mock((*mockSnapshotCluster).QueryCompaction).Return(
+		&datapb.CompactionPlanResult{
+			PlanID:   902,
+			State:    datapb.CompactionTaskState_completed,
+			Segments: []*datapb.CompactionSegment{{SegmentID: 202}},
+		}, nil).Build()
+	defer queryPatch.UnPatch()
+
+	// Transient materialization barrier keeps clustering waiting in executing.
+	cTask.QueryTaskOnWorker(cluster)
+	require.Equal(t, datapb.CompactionTaskState_executing, cTask.GetTaskProto().GetState())
+
+	// Committed snapshot segment TTL fails clustering out of executing.
+	prot.collectionBlocked = false
+	cTask.QueryTaskOnWorker(cluster)
+	require.Equal(t, datapb.CompactionTaskState_failed, cTask.GetTaskProto().GetState())
+}
+
+type nonPublisherCompactionMeta struct {
+	meta.CompactionMeta
+}
+
+func (nonPublisherCompactionMeta) CompactionContext() context.Context {
+	return context.Background()
+}
+
+func (nonPublisherCompactionMeta) StageAdmittedChange(context.Context, *model.SegmentChangeGroup, bool, ...meta.UpdateOperator) (*model.SegmentChangeGroup, bool, error) {
+	return nil, false, nil
+}
+
+func TestClusteringCompactionTask_CompleteTaskRequiresPublisher(t *testing.T) {
+	task := NewClusteringCompactionTask(&datapb.CompactionTask{
+		PlanID:       78,
+		TriggerID:    1,
+		CollectionID: 10,
+		PartitionID:  1,
+		Channel:      "ch-1",
+		Type:         datapb.CompactionType_ClusteringCompaction,
+		State:        datapb.CompactionTaskState_indexing,
+	}, nil, nonPublisherCompactionMeta{}, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	err := task.completeTask()
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }

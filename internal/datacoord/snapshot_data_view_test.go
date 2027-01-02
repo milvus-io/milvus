@@ -25,7 +25,9 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -35,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
+	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
 	datacatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	streamingcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
@@ -51,6 +54,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -150,6 +154,134 @@ func TestSnapshotCallbackCompatibility(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, drop(tc.id))
 			_, err = sm.GetSnapshot(ctx, 1, "cut")
+			require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+		})
+	}
+}
+
+func TestBatchSnapshotViewUsesOriginalFence(t *testing.T) {
+	h, cut := anchorFixture(t)
+	ctx, m := t.Context(), h.s.meta
+	base := func(id int64, start, commit uint64) *meta.SegmentInfo {
+		segment := admissionSegment(id)
+		segment.ManifestPath = packed.MarshalManifestPath("base", id)
+		segment.StorageVersion = storage.StorageV3
+		segment.StartPosition = &msgpb.MsgPosition{Timestamp: start}
+		segment.CommitTimestamp = commit
+		return segment
+	}
+	// The page runs after two more flushes and an import. A segment that
+	// started before the cut but committed at the cut is also too new.
+	m.Segments.PublishSegments([]*meta.SegmentInfo{
+		base(1, 10, 0), base(2, 100, 0), base(3, 101, 0),
+		base(4, 15, 100), base(5, 15, 99),
+		anchorL0(6, 60, 80), anchorL0(7, 100, 110),
+	})
+	positions := []*msgpb.MsgPosition{cut}
+	acks, release, err := h.s.pinBatchSnapshotView(ctx, 1, positions)
+	require.NoError(t, err)
+	defer release()
+	require.Equal(t, cut.Timestamp, acks[cut.ChannelName].TimeTick)
+	pinned := proto.CloneOf(acks[cut.ChannelName].DataView())
+	data, err := h.GenSnapshotFromDataViews(ctx, 1, positions, acks)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []int64{1, 5, 6}, data.SegmentIDs)
+	require.EqualValues(t, 100, data.SnapshotInfo.CreateTs)
+	require.True(t, proto.Equal(pinned, acks[cut.ChannelName].DataView()), "filtering a late view must not mutate the shared projection")
+	_, _, err = h.s.pinBatchSnapshotView(ctx, 99, positions)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+}
+
+func TestBatchSnapshotReplicatedGenerationAcrossStores(t *testing.T) {
+	client, err := clientv3.New(clientv3.Config{Endpoints: Params.EtcdCfg.Endpoints.GetAsStrings(), DialTimeout: 5 * time.Second})
+	require.NoError(t, err)
+	defer client.Close()
+	for _, tc := range []struct {
+		name   string
+		inline string
+		mode   datapb.SnapshotStorageMode
+	}{
+		{name: "MetaKV", inline: "true", mode: datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV},
+		{name: "object storage", inline: "false", mode: datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, cut := anchorFixture(t)
+			ctx, m := t.Context(), h.s.meta
+			setSegmentChangeTestParam(t, &Params.DataCoordCfg.SnapshotEnableSmallSnapshotOptimize, tc.inline)
+			setSegmentChangeTestParam(t, &Params.DataCoordCfg.SnapshotSmallSnapshotMaxBytes, "524288")
+			base := admissionSegment(10)
+			base.StorageVersion = storage.StorageV3
+			base.ManifestPath = packed.MarshalManifestPath(filepath.Join(m.ChunkManager.RootPath(), "insert_log/1/1/10"), 4)
+			base.StartPosition = &msgpb.MsgPosition{Timestamp: 5}
+			m.Segments.SetSegment(base.ID, base)
+			// The inline writer requires real transaction predicates.
+			kv := etcdkv.NewEtcdKV(client, "batch-generation-"+uuid.NewString()+"/meta")
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				require.NoError(t, kv.RemoveWithPrefix(cleanup, ""))
+			})
+			cat := datacatalog.NewCatalog(kv, "")
+			open := func() (*snapshot.SnapshotMeta, *snapshot.BatchSnapshotManager) {
+				sm, err := snapshot.NewSnapshotMeta(ctx, cat, m.ChunkManager)
+				require.NoError(t, err)
+				t.Cleanup(sm.Close)
+				jobs, err := snapshot.NewBatchSnapshotMeta(ctx, cat)
+				require.NoError(t, err)
+				sm.BatchJobs = jobs
+				manager := snapshot.NewSnapshotManager(m, sm, nil, nil, h, nil, nil, nil)
+				batch := snapshot.NewBatchSnapshotManager(ctx, jobs, m, manager)
+				t.Cleanup(batch.Close)
+				batch.Replication.PinView = h.s.pinBatchSnapshotView
+				return sm, batch
+			}
+			sm, batch := open()
+			// Preserve a local reader of the generation being superseded.
+			require.NoError(t, sm.SaveSnapshot(ctx, &snapshotstorage.SnapshotData{
+				SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 1, Name: "nightly", Id: 41},
+				Collection:   &datapb.CollectionDescription{Schema: readinessVectorSchema()},
+			}))
+			pin, _, err := sm.PinSnapshot(ctx, 1, "nightly", 0)
+			require.NoError(t, err)
+			require.NoError(t, batch.SubmitJob(ctx, &datapb.BatchSnapshotJob{
+				JobId: 100, SnapshotName: "nightly", State: datapb.BatchSnapshotJobState_BatchSnapshotJobPending,
+				Replicated: true, TotalCollections: 1, CchannelFreezeTs: 100,
+				PchannelFences: []*datapb.BatchSnapshotPChannelFence{{Pchannel: cut.ChannelName, TimeTick: cut.Timestamp}},
+			}))
+			page := &messagespb.BatchSnapshotChunk{NextCursor: 2, FirstSnapshotId: 42, CollectionIds: []int64{1}, Last: true}
+			// Lose only the cursor write after the generation CAS has succeeded.
+			fail := mockey.Mock((*datacatalog.Catalog).Update).When(func(c *datacatalog.Catalog, _ context.Context, actions ...metastore.UpdateAction) bool {
+				if c != cat || len(actions) != 1 {
+					return false
+				}
+				_, checkpoint := actions[0].Entry.(*datapb.BatchSnapshotJob)
+				return checkpoint
+			}).Return(merr.ErrServiceUnavailable).Build()
+			err = batch.ApplyChunk(ctx, 100, page)
+			fail.UnPatch()
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			committed, err := sm.GetSnapshot(ctx, 1, "nightly")
+			require.NoError(t, err)
+			require.EqualValues(t, 42, committed.GetId())
+			require.Equal(t, tc.mode, committed.GetStorageMode())
+			require.True(t, committed.GetReplicable())
+			require.Zero(t, batch.GetJob(100).SucceededCollections)
+			reopened, resumed := open()
+			require.NoError(t, resumed.ApplyChunk(ctx, 100, page))
+			require.EqualValues(t, 1, resumed.GetJob(100).SucceededCollections)
+			require.Zero(t, resumed.ActiveCount())
+			data, err := reopened.ReadSnapshotDataByID(ctx, 1, "nightly", true, 42)
+			require.NoError(t, err)
+			require.True(t, data.SnapshotInfo.GetReplicable())
+			require.Len(t, data.Segments, 1)
+			require.Equal(t, base.ManifestPath, data.Segments[0].GetManifestPath())
+			old, ok := reopened.SnapshotID2Info.Get(41)
+			require.True(t, ok)
+			require.Equal(t, datapb.SnapshotState_SnapshotStateDeleting, old.GetState())
+			require.Equal(t, []int64{pin}, old.GetPinIds())
+			_, _, _, err = reopened.UnpinSnapshot(ctx, pin)
+			require.NoError(t, err)
+			_, err = reopened.ReadSnapshotDataByID(ctx, 1, "nightly", false, 41)
 			require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
 		})
 	}

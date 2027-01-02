@@ -1402,10 +1402,8 @@ func (suite *MetaBasicSuite) TestValidateSegmentState_BlockedBySnapshot() {
 		suite.NoError(err)
 	})
 
-	// Regression: L0 delete compaction must bypass snapshot protection checks entirely.
-	// Snapshots only reference sealed L1/L2 segments; blocking L0 here would cause
-	// delta log accumulation, query latency spikes, and write stalls.
-	suite.Run("L0 compaction passes even when collection is snapshot-pending", func() {
+	// L0 retirement waits through materialization and resumes immediately after it.
+	suite.Run("L0 compaction waits for pending snapshot", func() {
 		sm := snapshot.CreateTestSnapshotMetaLoaded(suite.T())
 		sm.SetSnapshotPending(100)
 
@@ -1421,7 +1419,9 @@ func (suite *MetaBasicSuite) TestValidateSegmentState_BlockedBySnapshot() {
 			Type:          datapb.CompactionType_Level0DeleteCompaction,
 		}
 		err := m.ValidateSegmentStateBeforeCompleteCompactionMutation(l0Task)
-		suite.NoError(err)
+		suite.ErrorIs(err, merr.ErrCompactionBlocked)
+		sm.ClearSnapshotPending(100)
+		suite.NoError(m.ValidateSegmentStateBeforeCompleteCompactionMutation(l0Task))
 	})
 
 	suite.Run("L0 compaction passes even when input segment is snapshot-protected", func() {

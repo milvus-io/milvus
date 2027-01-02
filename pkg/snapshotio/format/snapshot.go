@@ -378,6 +378,22 @@ type AvroJSONKeyIndexEntry struct {
 	Stats   *AvroJSONKeyStats `avro:"stats"`
 }
 
+// The V6 writer schema is immutable. Only share its full JSON representation:
+// every OCF still has a private encoder, header and random sync marker.
+var manifestSchemaJSON = sync.OnceValues(func() ([]byte, error) {
+	schema, err := ManifestSchema()
+	if err != nil {
+		return nil, err
+	}
+	return ocf.FullSchemaMarshaler(schema)
+})
+
+// ManifestSchemaBytes is a lower bound for each self-describing OCF.
+func ManifestSchemaBytes() (int64, error) {
+	data, err := manifestSchemaJSON()
+	return int64(len(data)), err
+}
+
 // MarshalSegmentManifest writes one segment in an OCF with its complete writer schema.
 func MarshalSegmentManifest(segment *datapb.SegmentDescription) ([]byte, error) {
 	avroSchema, err := ManifestSchema()
@@ -385,7 +401,9 @@ func MarshalSegmentManifest(segment *datapb.SegmentDescription) ([]byte, error) 
 		return nil, merr.WrapErrServiceInternalErr(err, "failed to get manifest schema")
 	}
 	var buf bytes.Buffer
-	encoder, err := ocf.NewEncoderWithSchema(avroSchema, &buf, ocf.WithSchemaMarshaler(ocf.FullSchemaMarshaler))
+	encoder, err := ocf.NewEncoderWithSchema(avroSchema, &buf, ocf.WithSchemaMarshaler(func(avro.Schema) ([]byte, error) {
+		return manifestSchemaJSON()
+	}))
 	if err != nil {
 		return nil, merr.WrapErrServiceInternalErr(err, "failed to create avro container")
 	}

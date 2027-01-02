@@ -6,8 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -425,4 +427,93 @@ func (s *MixCompactionTaskSuite) TestQueryTaskOnWorker() {
 
 	s.Equal(taskcommon.Retry, t1.GetTaskState())
 	s.Equal("DataNode reported compaction timeout", t1.GetTaskProto().GetFailReason())
+}
+
+type stubSnapshotCompactionProtection struct {
+	collectionBlocked bool
+	l0Blocked         bool
+	protectedSegments map[int64]bool
+}
+
+type mockSnapshotCluster struct{ session.Cluster }
+
+func (s *stubSnapshotCompactionProtection) IsSegmentCompactionProtected(segmentID int64) bool {
+	return s.protectedSegments[segmentID]
+}
+
+func (s *stubSnapshotCompactionProtection) IsCollectionCompactionBlocked(int64) bool {
+	return s.collectionBlocked
+}
+
+func (s *stubSnapshotCompactionProtection) IsCollectionL0CompactionBlocked(int64) bool {
+	return s.l0Blocked
+}
+
+func TestMixCompactionTask_SnapshotBarrierVsLongLivedTTL(t *testing.T) {
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	prot := &stubSnapshotCompactionProtection{
+		collectionBlocked: true,
+		protectedSegments: map[int64]bool{101: true},
+	}
+	mt.CompactionProtection = prot
+	require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:            101,
+			CollectionID:  10,
+			PartitionID:   1,
+			InsertChannel: "ch-1",
+			Level:         datapb.SegmentLevel_L1,
+			State:         commonpb.SegmentState_Flushed,
+		},
+	}))
+	taskMeta := NewCompactionTaskMetaOverCatalog(mt.Catalog)
+	mixTask := NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID:        901,
+		TriggerID:     1,
+		CollectionID:  10,
+		PartitionID:   1,
+		Channel:       "ch-1",
+		Type:          datapb.CompactionType_MixCompaction,
+		State:         datapb.CompactionTaskState_executing,
+		NodeID:        11,
+		InputSegments: []int64{101},
+		Schema:        meta.NewTestSchema(),
+	}, nil, mt, taskMeta, index.NewTestVersionManager())
+	require.NoError(t, taskMeta.SaveCompactionTask(ctx, mixTask.GetTaskProto()))
+
+	cluster := &mockSnapshotCluster{}
+	queryPatch := mockey.Mock((*mockSnapshotCluster).QueryCompaction).Return(
+		&datapb.CompactionPlanResult{
+			PlanID:   901,
+			State:    datapb.CompactionTaskState_completed,
+			Segments: []*datapb.CompactionSegment{{SegmentID: 201}},
+		}, nil).Build()
+	defer queryPatch.UnPatch()
+
+	// Phase 1: in-flight snapshot materialization barrier pauses publication cleanly.
+	mixTask.QueryTaskOnWorker(cluster)
+	require.Equal(t, datapb.CompactionTaskState_executing, mixTask.GetTaskProto().GetState())
+	require.False(t, mixTask.Process())
+
+	// Phase 2: snapshot committed with long-lived segment TTL (materialization barrier cleared).
+	// Mix task must fail out of executing so same-channel L0 compaction is not blocked until TTL expires.
+	prot.collectionBlocked = false
+	err = mt.ValidateSegmentStateBeforeCompleteCompactionMutation(mixTask.GetTaskProto())
+	require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+	require.True(t, meta.IsSnapshotSegmentProtected(err))
+	require.False(t, meta.IsTransientSnapshotCompactionBlock(err))
+	_, pubErr := mt.CompleteCompactionMutation(ctx, mixTask.GetTaskProto(), &datapb.CompactionPlanResult{
+		PlanID:   901,
+		State:    datapb.CompactionTaskState_completed,
+		Segments: []*datapb.CompactionSegment{{SegmentID: 201}},
+	})
+	require.ErrorIs(t, pubErr, merr.ErrCompactionBlocked)
+	require.True(t, meta.IsSnapshotSegmentProtected(pubErr))
+	require.False(t, meta.IsTransientSnapshotCompactionBlock(pubErr))
+
+	mixTask.QueryTaskOnWorker(cluster)
+	require.Equal(t, datapb.CompactionTaskState_failed, mixTask.GetTaskProto().GetState())
+	require.True(t, mixTask.Process(), "failed Mix task must exit executing state and release channel exclusion")
 }

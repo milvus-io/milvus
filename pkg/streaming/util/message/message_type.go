@@ -155,6 +155,9 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 	MessageTypeFlushAll: {
 		ExclusiveRequired: true,
 	},
+	MessageTypeCreateAllSnapshots: {
+		ExclusiveRequired: true,
+	},
 	MessageTypeAlterWAL: {
 		ExclusiveRequired: true,
 	},

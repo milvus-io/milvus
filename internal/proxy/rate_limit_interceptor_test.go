@@ -589,6 +589,7 @@ func TestRateLimitInterceptor_ZeroTokenRequestsBypassLimiter(t *testing.T) {
 		{"disabled update", &milvuspb.UpdateRequest{DbName: "db1", CollectionName: "source"}},
 		{"disabled partition update", &milvuspb.UpdateRequest{DbName: "db1", CollectionName: "source", PartitionName: "p1"}},
 		{"create", &milvuspb.CreateSnapshotRequest{DbName: "db1", CollectionName: "source", Name: "snapshot"}},
+		{"create all", &milvuspb.CreateAllSnapshotsRequest{Name: "snapshot"}},
 		{"drop", &milvuspb.DropSnapshotRequest{DbName: "db1", CollectionName: "source", Name: "snapshot"}},
 		{"pin", &milvuspb.PinSnapshotDataRequest{DbName: "db1", CollectionName: "source", Name: "snapshot"}},
 		{"unpin", &milvuspb.UnpinSnapshotDataRequest{PinId: 1}},

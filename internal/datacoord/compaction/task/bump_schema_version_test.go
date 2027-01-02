@@ -21,8 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
 
@@ -955,4 +957,54 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestResetSegmentCompacting() {
 		s.Require().NotNil(seg)
 		s.False(seg.IsCompacting, "segment %d should no longer be compacting after reset", segID)
 	}
+}
+
+func TestBumpSchemaVersionCompactionTask_SnapshotBarrierVsLongLivedTTL(t *testing.T) {
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	prot := &stubSnapshotCompactionProtection{
+		collectionBlocked: true,
+		protectedSegments: map[int64]bool{101: true},
+	}
+	mt.CompactionProtection = prot
+	require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:            101,
+			CollectionID:  10,
+			PartitionID:   1,
+			InsertChannel: "ch-1",
+			Level:         datapb.SegmentLevel_L1,
+			State:         commonpb.SegmentState_Flushed,
+		},
+	}))
+	taskMeta := NewCompactionTaskMetaOverCatalog(mt.Catalog)
+	bumpTask := NewBumpSchemaVersionTask(&datapb.CompactionTask{
+		PlanID:        903,
+		TriggerID:     1,
+		CollectionID:  10,
+		PartitionID:   1,
+		Channel:       "ch-1",
+		Type:          datapb.CompactionType_BumpSchemaVersionCompaction,
+		State:         datapb.CompactionTaskState_executing,
+		NodeID:        11,
+		InputSegments: []int64{101},
+	}, nil, mt, taskMeta, index.NewTestVersionManager())
+	require.NoError(t, taskMeta.SaveCompactionTask(ctx, bumpTask.GetTaskProto()))
+
+	cluster := &mockSnapshotCluster{}
+	queryPatch := mockey.Mock((*mockSnapshotCluster).QueryCompaction).Return(
+		&datapb.CompactionPlanResult{
+			PlanID:   903,
+			State:    datapb.CompactionTaskState_completed,
+			Segments: []*datapb.CompactionSegment{{SegmentID: 203}},
+		}, nil).Build()
+	defer queryPatch.UnPatch()
+
+	bumpTask.QueryTaskOnWorker(cluster)
+	require.Equal(t, datapb.CompactionTaskState_executing, bumpTask.GetTaskProto().GetState())
+
+	prot.collectionBlocked = false
+	bumpTask.QueryTaskOnWorker(cluster)
+	require.Equal(t, datapb.CompactionTaskState_failed, bumpTask.GetTaskProto().GetState())
 }

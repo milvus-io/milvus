@@ -2255,6 +2255,28 @@ func (c *Client) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	})
 }
 
+func (c *Client) CreateAllSnapshots(ctx context.Context, req *datapb.CreateAllSnapshotsRequest, opts ...grpc.CallOption) (*datapb.CreateAllSnapshotsResponse, error) {
+	req = typeutil.Clone(req)
+	commonpbutil.UpdateMsgBase(
+		req.GetBase(),
+		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.grpcClient.GetNodeID())),
+	)
+	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*datapb.CreateAllSnapshotsResponse, error) {
+		return client.CreateAllSnapshots(ctx, req, opts...)
+	})
+}
+
+func (c *Client) GetCreateAllSnapshotsState(ctx context.Context, req *datapb.GetCreateAllSnapshotsStateRequest, opts ...grpc.CallOption) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
+	req = typeutil.Clone(req)
+	commonpbutil.UpdateMsgBase(
+		req.GetBase(),
+		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.grpcClient.GetNodeID())),
+	)
+	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
+		return client.GetCreateAllSnapshotsState(ctx, req, opts...)
+	})
+}
+
 func (c *Client) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
 	req = typeutil.Clone(req)
 	commonpbutil.UpdateMsgBase(

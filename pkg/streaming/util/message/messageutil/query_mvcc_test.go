@@ -34,6 +34,7 @@ func TestQueryTransformMessageClassification(t *testing.T) {
 		{message.MessageTypeDropCollection, true, false},
 		{message.MessageTypeTruncateCollection, true, false},
 		{message.MessageTypeFlushAll, true, true},
+		{message.MessageTypeCreateAllSnapshots, true, true},
 		{message.MessageTypeAlterWAL, true, true},
 		{message.MessageTypeInsert, false, false},
 		{message.MessageTypeTimeTick, false, false},

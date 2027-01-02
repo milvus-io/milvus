@@ -517,6 +517,14 @@ func (m *ExternalCollectionRefreshMeta) updateJobStateWithPreApply(
 
 	if preApply != nil {
 		if err := preApply(job); err != nil {
+			if errors.Is(err, merr.ErrCompactionBlocked) {
+				// Snapshot barrier is temporary; keep job in its current state so
+				// checker retries publication after the snapshot barrier clears.
+				mlog.Info(m.ctx, "defer external refresh publication while snapshot barrier is active",
+					mlog.Int64("jobID", jobID),
+					mlog.Err(err))
+				return false, err
+			}
 			cloneJob := proto.Clone(job).(*datapb.ExternalCollectionRefreshJob)
 			cloneJob.State = indexpb.JobState_JobStateFailed
 			cloneJob.FailReason = err.Error()

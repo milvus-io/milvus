@@ -250,10 +250,10 @@ func TestJSONFlatSummaryConsumersExcludeRetiredArtifacts(t *testing.T) {
 		snapshot, err := (&ServerHandler{s: s}).GenSnapshot(ctx, 1, []*msgpb.MsgPosition{{ChannelName: "ch-1", Timestamp: 20}})
 		require.NoError(t, err)
 		require.Len(t, snapshot.Indexes, 2, "logical definitions survive in snapshots")
+		require.ElementsMatch(t, []int64{flat.IndexID, typed.IndexID}, []int64{snapshot.Indexes[0].GetIndexID(), snapshot.Indexes[1].GetIndexID()})
 		require.Empty(t, snapshot.BuildIDs, "retired artifacts must not be pinned or restored")
 		require.Len(t, snapshot.Segments, 1)
-		require.Len(t, snapshot.Segments[0].GetIndexFiles(), 1)
-		require.EqualValues(t, 11, snapshot.Segments[0].GetIndexFiles()[0].GetIndexID())
+		require.Empty(t, snapshot.Segments[0].GetIndexFiles(), "the active typed index has no files")
 		require.Equal(t, reads, read.Times(), "snapshot capture uses inventory without opening the manifest")
 	})
 }

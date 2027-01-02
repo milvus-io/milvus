@@ -164,6 +164,15 @@ func (b *mutableMesasgeBuilder[H, B]) WithUnreplicable() *mutableMesasgeBuilder[
 	return b
 }
 
+// WithBarrierTimeTick sets the minimum timetick barrier on the message so
+// streamingnode flushes stale prefetched TSOs before assigning its timetick.
+func (b *mutableMesasgeBuilder[H, B]) WithBarrierTimeTick(tt uint64) *mutableMesasgeBuilder[H, B] {
+	if tt > 0 {
+		b.WithProperty(messageBarrierTimeTick, EncodeUint64(tt))
+	}
+	return b
+}
+
 // WithBody creates a new builder with message body.
 func (b *mutableMesasgeBuilder[H, B]) WithBody(body B) *mutableMesasgeBuilder[H, B] {
 	b.body = body

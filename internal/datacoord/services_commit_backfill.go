@@ -164,10 +164,11 @@ func (s *Server) CommitBackfillResult(ctx context.Context, req *datapb.CommitBac
 				SegmentStatuses:   sortStatuses(statuses),
 			}, nil
 		}
-		operators := make([]meta.UpdateOperator, 0, len(batch))
+		operators := make([]meta.UpdateOperator, 0, len(batch)+1)
 		for _, unit := range batch {
 			operators = append(operators, unit.operator)
 		}
+		operators = append(operators, meta.MarkSnapshotMaterializationBarrier(result.CollectionID))
 		if err := s.meta.UpdateSegmentsInfo(ctx, operators...); err != nil {
 			log.Error(ctx, "CommitBackfillResult V2 column-group update failed",
 				mlog.Err(err), mlog.Int("segments", len(batch)))
@@ -265,7 +266,7 @@ func (s *Server) CommitBackfillResult(ctx context.Context, req *datapb.CommitBac
 		for _, unit := range batch {
 			commits = append(commits, unit.commit)
 		}
-		if err := s.meta.CommitSegmentManifests(ctx, commits); err != nil {
+		if err := s.meta.CommitSegmentManifests(ctx, commits, meta.MarkSnapshotMaterializationBarrier(result.CollectionID)); err != nil {
 			log.Error(ctx, "CommitBackfillResult V3 manifest commit batch failed",
 				mlog.Err(err), mlog.Int("batchStart", start), mlog.Int("batchEnd", end))
 			lastErr = err

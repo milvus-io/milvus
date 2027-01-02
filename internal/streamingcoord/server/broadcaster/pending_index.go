@@ -3,6 +3,7 @@ package broadcaster
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -19,12 +20,20 @@ type pendingBroadcast struct {
 type pendingBroadcastIndex struct {
 	mu          sync.RWMutex
 	collections map[int64]map[uint64]*pendingBroadcast
+	// The cluster barrier is queried for every segment and build in GC.
+	// Keep the idle path independent of per-collection ACK traffic.
+	clusterPending atomic.Bool
 }
 
 // track runs before a new or recovered task is published.
 func (i *pendingBroadcastIndex) track(task *broadcastTask) {
 	id := message.BroadcastCollectionID(task.msg)
-	if id == 0 {
+	// Reserve collection zero for the cluster barrier. This entry is
+	// installed before the first shard ACK can release post-cut flushes
+	// and survives recovery until AckAll has installed the durable job.
+	clusterSnapshot := task.msg.MessageType() == message.MessageTypeCreateAllSnapshots &&
+		task.msg.IsPChannelLevel() && message.IsAckBarrier(task.msg)
+	if id == 0 && !clusterSnapshot {
 		return
 	}
 	task.collectionID = id
@@ -46,11 +55,18 @@ func (i *pendingBroadcastIndex) track(task *broadcastTask) {
 		i.collections[id] = make(map[uint64]*pendingBroadcast)
 	}
 	i.collections[id][broadcastID] = entry
+	if id == 0 {
+		i.clusterPending.Store(true)
+	}
 }
 
 // Copy values only at recovery or after a successful save. The task may already
 // contain the next ACK while its catalog write is in flight or being retried.
 func businessAckTimeTicks(task *broadcastTask) map[string]uint64 {
+	if task.collectionID == 0 {
+		// Cluster barriers only need their presence tracked.
+		return nil
+	}
 	var ticks map[string]uint64
 	for idx, channel := range task.header().VChannels {
 		tick := task.task.AckedCheckpoints[idx].GetTimeTick()
@@ -82,11 +98,17 @@ func (i *pendingBroadcastIndex) remove(collectionID int64, broadcastID uint64) {
 	delete(tasks, broadcastID)
 	if len(tasks) == 0 {
 		delete(i.collections, collectionID)
+		if collectionID == 0 {
+			i.clusterPending.Store(false)
+		}
 	}
 }
 
 func (bm *broadcastTaskManager) HasPendingBroadcast(collectionID int64, msgTypes ...message.MessageType) bool {
 	i := &bm.pending
+	if collectionID == 0 && !i.clusterPending.Load() {
+		return false
+	}
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	for _, entry := range i.collections[collectionID] {

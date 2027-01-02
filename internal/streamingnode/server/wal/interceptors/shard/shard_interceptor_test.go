@@ -961,6 +961,39 @@ func TestCreateSnapshotSealsSegmentsBeforeAppend(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+type batchSnapshotShardManagerStub struct {
+	shards.ShardManager
+}
+
+func (*batchSnapshotShardManagerStub) FlushAllAndFenceSegmentAllocUntil(uint64) ([]int64, error) {
+	return nil, nil
+}
+
+func TestCreateAllSnapshotsFencesSegmentAllocationBeforeAppend(t *testing.T) {
+	manager := &batchSnapshotShardManagerStub{}
+	sealed := false
+	patch := mockey.Mock((*batchSnapshotShardManagerStub).FlushAllAndFenceSegmentAllocUntil).To(func(_ *batchSnapshotShardManagerStub, tt uint64) ([]int64, error) {
+		assert.Equal(t, uint64(200), tt)
+		sealed = true
+		return []int64{1, 2}, nil
+	}).Build()
+	defer patch.UnPatch()
+	impl := &shardInterceptor{shardManager: manager}
+	impl.initOpTable()
+	msg := message.NewCreateAllSnapshotsMessageBuilderV2().WithUnreplicable().
+		WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 1}).
+		WithBody(&message.CreateAllSnapshotsMessageBody{}).
+		WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p1"}, ControlChannel: "p1_vcchan"}).
+		MustBuildBroadcast().WithBroadcastID(1).SplitIntoMutableMessage()[0].WithTimeTick(200)
+	require.True(t, msg.MessageType().IsExclusiveRequired())
+	require.True(t, msg.IsPChannelLevel())
+	_, err := impl.DoAppend(context.Background(), msg, func(_ context.Context, _ message.MutableMessage) (message.MessageID, error) {
+		require.True(t, sealed)
+		return rmq.NewRmqID(1), nil
+	})
+	require.NoError(t, err)
+}
+
 func TestDropPartitionUpdatesManagerAfterAppend(t *testing.T) {
 	for _, failAt := range []string{"none", "append"} {
 		t.Run(failAt, func(t *testing.T) {

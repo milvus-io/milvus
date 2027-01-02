@@ -384,6 +384,17 @@ type JobIDReq struct {
 
 func (req *JobIDReq) GetJobID() string { return req.JobID }
 
+type CreateAllSnapshotsReq struct {
+	SnapshotName                string `json:"snapshotName" binding:"required"`
+	Description                 string `json:"description"`
+	CompactionProtectionSeconds int64  `json:"compactionProtectionSeconds" binding:"gte=0"`
+}
+
+type GetCreateAllSnapshotsStateReq struct {
+	// Accept either representation returned by create_all without a float64 conversion.
+	JobID stdjson.Number `json:"jobId" binding:"required"`
+}
+
 type CreateSnapshotReq struct {
 	DbName                      string `json:"dbName"`
 	CollectionName              string `json:"collectionName" binding:"required"`

@@ -35,6 +35,8 @@ import (
 	kvrootcoord "github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/types"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
@@ -51,6 +53,10 @@ import (
 )
 
 type creationDataViewTestCoord struct{ types.MixCoord }
+
+type noopRestoreBroadcastAPI struct{ broadcaster.BroadcastAPI }
+
+func (*noopRestoreBroadcastAPI) Close() {}
 
 func (*creationDataViewTestCoord) CreateCollectionDataViewWithTransformStarts(context.Context, message.BroadcastResultCreateCollectionMessageV1) error {
 	panic("mock with mockey")
@@ -223,7 +229,9 @@ func TestCollectionCreationPreservesSchemaVersionOnReplay(t *testing.T) {
 				require.NoError(t, apply(), "same-message replay is idempotent")
 				require.Equal(t, version, readPersisted().SchemaVersion)
 				if restore {
+					mStart := mockey.Mock(broadcast.StartUnreplicableBroadcastWithResourceKeys).Return(&noopRestoreBroadcastAPI{}, nil).Build()
 					require.NoError(t, core.CompleteRestoreCollection(ctx, 100))
+					mStart.UnPatch()
 				}
 
 				// A later schema has already committed when an old creation callback replays.

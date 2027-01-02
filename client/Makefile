@@ -31,3 +31,4 @@ unittest:
 generate-mockery:
 	@echo "Generating mockery Milvus service server"
 	@../bin/mockery --srcpkg=github.com/milvus-io/milvus-proto/go-api/v3/milvuspb --name=MilvusServiceServer --filename=mock_milvus_server_test.go --output=milvusclient --outpkg=milvusclient --with-expecter
+	@$(GO) -C .. run ./scripts/mockery_adapter_filter client/milvusclient/snapshot_test.go client/milvusclient

@@ -20,14 +20,17 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // deleteGroupCleanup aborts (if non-terminal) then deletes a group. Used by
@@ -1323,4 +1326,683 @@ func TestMeta_LoadSegmentChangeGroups_MemberConflictFailClosed(t *testing.T) {
 
 	_, _, _, err = m.loadSegmentChangeGroups(ctx)
 	require.Error(t, err, "persisted member overlap must fail recovery")
+}
+
+type pendingL0Snapshot struct{ CompactionProtection }
+
+func (pendingL0Snapshot) IsCollectionL0CompactionBlocked(int64) bool { return true }
+
+func TestBatchSnapshotGuardsSegmentChangeCommit(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	g := NewTestGroup()
+	g.Source = model.SegmentChangeSourceForceMerge
+	require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
+	g = g.Clone()
+	g.State = model.SegmentChangeStateReady
+	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, g))
+	committed := g.Clone()
+	committed.CommitTS = 99
+	committed.State = model.SegmentChangeStateCommitted
+	m.CompactionProtection = pendingL0Snapshot{}
+	err = m.UpdateSegmentsInfoAndChangeGroups(ctx, []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(committed)})
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Equal(t, model.SegmentChangeStateReady, m.GetSegmentChangeGroup(ctx, g.CollectionID, g.GroupID).State)
+}
+
+type pausedL0Catalog struct {
+	metastore.GenericCatalog
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (c *pausedL0Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	close(c.started)
+	<-c.resume
+	return c.GenericCatalog.Update(ctx, actions...)
+}
+
+func TestBatchSnapshotHandoffOrdersL0CatalogWrite(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	seg := BuildSegment(42, 1, 2, "p_42v0")
+	require.NoError(t, m.AddSegment(ctx, seg))
+	catalog := &pausedL0Catalog{GenericCatalog: m.Catalog, started: make(chan struct{}), resume: make(chan struct{})}
+	m.Catalog = catalog
+	done := make(chan error, 1)
+	go func() {
+		done <- m.UpdateSegmentsInfo(ctx, MarkL0Compaction(42), UpdateStatusOperator(2, commonpb.SegmentState_Dropped))
+	}()
+	select {
+	case <-catalog.started:
+	case err := <-done:
+		t.Fatalf("L0 publication failed before its catalog write: %v", err)
+	}
+	heldBarrier := !m.snapshotBarrierMu.TryLock()
+	if !heldBarrier {
+		m.snapshotBarrierMu.Unlock()
+	}
+	groupFree := m.groupMu.TryLock()
+	if groupFree {
+		m.groupMu.Unlock()
+	}
+	close(catalog.resume)
+	require.NoError(t, <-done)
+	require.True(t, heldBarrier, "durable Pending must wait for an L0 catalog write that already passed its gate")
+	require.True(t, groupFree, "L0 catalog write must not hold groupMu")
+	unlock := m.LockBatchSnapshotHandoff()
+	require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(2).GetState())
+	unlock()
+}
+
+type blockedCollectionCompaction struct {
+	CompactionProtection
+	collectionID int64
+	segmentID    int64
+	l0Blocked    bool
+}
+
+func (b blockedCollectionCompaction) IsCollectionCompactionBlocked(id int64) bool {
+	return b.collectionID != 0 && id == b.collectionID
+}
+
+func (b blockedCollectionCompaction) IsSegmentCompactionProtected(id int64) bool {
+	return b.segmentID != 0 && id == b.segmentID
+}
+
+func (b blockedCollectionCompaction) IsCollectionL0CompactionBlocked(id int64) bool {
+	return b.l0Blocked && b.collectionID != 0 && id == b.collectionID
+}
+
+type pausedUpdateCatalog struct {
+	metastore.GenericCatalog
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (c *pausedUpdateCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	close(c.started)
+	<-c.resume
+	return c.GenericCatalog.Update(ctx, actions...)
+}
+
+func TestDirectMixCompactionBlockedAndSerializedWithHandoff(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	oldKey := Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("false")
+	defer Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(oldKey)
+
+	input := BuildSegment(42, 1, 10, "p_42v0")
+	input.State = commonpb.SegmentState_Flushed
+	input.Level = datapb.SegmentLevel_L1
+	input.NumOfRows = 100
+	require.NoError(t, m.AddSegment(ctx, input))
+
+	task := &datapb.CompactionTask{
+		PlanID:        7,
+		CollectionID:  42,
+		PartitionID:   1,
+		Channel:       "p_42v0",
+		Type:          datapb.CompactionType_MixCompaction,
+		InputSegments: []int64{10},
+		Schema:        &schemapb.CollectionSchema{Version: 0},
+	}
+	result := &datapb.CompactionPlanResult{
+		PlanID: 7,
+		Segments: []*datapb.CompactionSegment{
+			{SegmentID: 20, NumOfRows: 100, Channel: "p_42v0"},
+		},
+	}
+
+	m.CompactionProtection = blockedCollectionCompaction{collectionID: 42}
+	_, err = m.CompleteCompactionMutation(ctx, task, result)
+	require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+	require.Nil(t, m.Segments.GetSegment(20))
+	require.Equal(t, commonpb.SegmentState_Flushed, m.Segments.GetSegment(10).GetState())
+
+	m.CompactionProtection = nil
+	catalog := &pausedUpdateCatalog{GenericCatalog: m.Catalog, started: make(chan struct{}), resume: make(chan struct{})}
+	m.Catalog = catalog
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.CompleteCompactionMutation(ctx, task, result)
+		done <- err
+	}()
+	select {
+	case <-catalog.started:
+	case err := <-done:
+		t.Fatalf("direct mix compaction failed before catalog update: %v", err)
+	}
+	heldBarrier := !m.snapshotBarrierMu.TryLock()
+	if !heldBarrier {
+		m.snapshotBarrierMu.Unlock()
+	}
+	groupFree := m.groupMu.TryLock()
+	if groupFree {
+		m.groupMu.Unlock()
+	}
+	close(catalog.resume)
+	require.NoError(t, <-done)
+	require.True(t, heldBarrier, "direct mix compaction must hold snapshotBarrierMu.RLock through catalog write and publish")
+	require.True(t, groupFree, "direct mix compaction must not hold groupMu across catalog write")
+	require.NotNil(t, m.Segments.GetSegment(20))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(10).GetState())
+}
+
+func TestBatchSnapshotGuardsExternalRefresh(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	// Path 1: SegmentChangeGroup with ExternalRefresh source must be blocked.
+	g := NewTestGroup()
+	g.Source = model.SegmentChangeSourceExternalRefresh
+	require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
+	g = g.Clone()
+	g.State = model.SegmentChangeStateReady
+	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, g))
+	committed := g.Clone()
+	committed.CommitTS = 99
+	committed.State = model.SegmentChangeStateCommitted
+	m.CompactionProtection = blockedCollectionCompaction{collectionID: g.CollectionID, l0Blocked: true}
+	err = m.UpdateSegmentsInfoAndChangeGroups(ctx, []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(committed)})
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Equal(t, model.SegmentChangeStateReady, m.GetSegmentChangeGroup(ctx, g.CollectionID, g.GroupID).State)
+
+	// Path 2: direct UpdateSegmentsInfo with MarkExternalRefresh / MarkSnapshotMaterializationBarrier
+	// must be blocked while materialization is active.
+	seg := BuildSegment(g.CollectionID, 1, 200, "p_ext")
+	seg.State = commonpb.SegmentState_Flushed
+	require.NoError(t, m.AddSegment(ctx, seg))
+	err = m.UpdateSegmentsInfo(ctx, MarkExternalRefresh(g.CollectionID), UpdateStatusOperator(200, commonpb.SegmentState_Dropped))
+	require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+	require.Equal(t, commonpb.SegmentState_Flushed, m.Segments.GetSegment(200).GetState())
+
+	// Path 3: startup recovery of an empty-output READY ExternalRefresh group
+	// with live parents must defer publication while materialization barrier is active.
+	emptyGroup := NewTestGroup()
+	emptyGroup.GroupID = 9901
+	emptyGroup.CollectionID = g.CollectionID
+	emptyGroup.Source = model.SegmentChangeSourceExternalRefresh
+	emptyGroup.NewSegmentIDs = nil
+	emptyGroup.SupersededSegmentIDs = []int64{200}
+	require.NoError(t, m.AddSegmentChangeGroup(ctx, emptyGroup))
+	emptyGroup = emptyGroup.Clone()
+	emptyGroup.State = model.SegmentChangeStateReady
+	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, emptyGroup))
+	require.NoError(t, m.reconcileAliveSegmentChangeGroup(ctx, emptyGroup, nil))
+	require.Equal(t, model.SegmentChangeStateReady, m.GetSegmentChangeGroup(ctx, g.CollectionID, 9901).State, "empty-output ExternalRefresh recovery must defer under active snapshot barrier")
+	require.Equal(t, commonpb.SegmentState_Flushed, m.Segments.GetSegment(200).GetState(), "superseded parent must stay Flushed while snapshot barrier is active")
+
+	// Path 4: post-commit snapshot compaction protection TTL (l0Blocked=false)
+	// must NOT block backfill or external-refresh publication.
+	m.CompactionProtection = blockedCollectionCompaction{collectionID: g.CollectionID, segmentID: 200, l0Blocked: false}
+	require.NoError(t, m.UpdateSegmentsInfo(ctx, MarkSnapshotMaterializationBarrier(g.CollectionID), UpdateStatusOperator(200, commonpb.SegmentState_Dropped)))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(200).GetState())
+}
+
+func TestSnapshotCandidateSegmentsExcludesInvisibleCompactionOutputs(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	// Input segment (visible), unpublished clustering output (invisible+compaction),
+	// and normal unsorted flushed segment (invisible, not compaction).
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 100, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+	})))
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 200, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		IsInvisible: true, CreatedByCompaction: true,
+	})))
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 300, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		IsInvisible: true, CreatedByCompaction: false,
+	})))
+
+	candidates := m.SnapshotCandidateSegments(10)
+	got := make([]int64, 0, len(candidates))
+	for _, s := range candidates {
+		got = append(got, s.GetID())
+	}
+	require.ElementsMatch(t, []int64{100, 300}, got, "invisible compaction output must be excluded while normal flush segments stay included")
+}
+
+func TestCollectionToGroupsIndexScopesExclusions(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	g1 := NewTestGroup()
+	g1.GroupID = 101
+	g1.CollectionID = 10
+	g1.NewSegmentIDs = []int64{1001}
+	g1.SupersededSegmentIDs = []int64{1002}
+	require.NoError(t, m.AddSegmentChangeGroup(ctx, g1))
+
+	g2 := NewTestGroup()
+	g2.GroupID = 201
+	g2.CollectionID = 20
+	g2.NewSegmentIDs = []int64{2001}
+	g2.SupersededSegmentIDs = []int64{2002}
+	require.NoError(t, m.AddSegmentChangeGroup(ctx, g2))
+
+	ex10 := m.SegmentChangeCompactionExclusions(10)
+	require.True(t, ex10.Contain(1001))
+	require.True(t, ex10.Contain(1002))
+	require.False(t, ex10.Contain(2001))
+
+	aborted := g1.Clone()
+	aborted.State = model.SegmentChangeStateAborted
+	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, aborted))
+	require.NoError(t, m.DeleteSegmentChangeGroup(ctx, 10, 101))
+	require.Empty(t, m.SegmentChangeCompactionExclusions(10).Collect())
+	require.True(t, m.SegmentChangeCompactionExclusions(20).Contain(2001))
+
+	require.NoError(t, m.DropSegmentChangeGroupsOfCollection(ctx, 20))
+	require.NotContains(t, m.collectionToGroups, int64(20), "DropSegmentChangeGroupsOfCollection must clear collectionToGroups")
+}
+
+func TestPublishClusteringSegmentsSerializesWithHandoff(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 100, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+	})))
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 200, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed, IsInvisible: true,
+	})))
+
+	// When blocked, onVisible must not execute and no segments may change state.
+	m.CompactionProtection = blockedCollectionCompaction{collectionID: 10}
+	called := false
+	err = m.PublishClusteringSegments(ctx, 10, 99, []int64{100}, []int64{200}, func() error {
+		called = true
+		return nil
+	})
+	require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+	require.False(t, called)
+	require.True(t, m.Segments.GetSegment(200).GetIsInvisible())
+	require.Equal(t, commonpb.SegmentState_Flushed, m.Segments.GetSegment(100).GetState())
+
+	// When not blocked, PublishClusteringSegments holds snapshotBarrierMu.RLock()
+	// across the visibility flip and retires input segments atomically against handoff.
+	m.CompactionProtection = nil
+	heldLock := false
+	err = m.PublishClusteringSegments(ctx, 10, 99, []int64{100}, []int64{200}, func() error {
+		heldLock = !m.snapshotBarrierMu.TryLock()
+		if !heldLock {
+			m.snapshotBarrierMu.Unlock()
+		}
+		require.False(t, m.Segments.GetSegment(200).GetIsInvisible())
+		require.Equal(t, int64(99), m.Segments.GetSegment(200).GetPartitionStatsVersion())
+		require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(100).GetState(), "input segments must already be retired before onVisible")
+		return nil
+	})
+	require.NoError(t, err)
+	require.True(t, heldLock, "PublishClusteringSegments must hold snapshotBarrierMu.RLock across onVisible")
+	require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(100).GetState())
+}
+
+func TestPublishClusteringSegments_RetiredPlan(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	for _, seg := range []*datapb.SegmentInfo{
+		{ID: 100, State: commonpb.SegmentState_Dropped},
+		{ID: 101, State: commonpb.SegmentState_Flushed},
+		{ID: 102, State: commonpb.SegmentState_Flushed},
+		{ID: 200, State: commonpb.SegmentState_Flushed, IsInvisible: true},
+		{ID: 201, State: commonpb.SegmentState_Dropped, PartitionStatsVersion: 99},
+		{ID: 202, State: commonpb.SegmentState_Flushed, PartitionStatsVersion: 98},
+		{ID: 203, State: commonpb.SegmentState_Flushed, PartitionStatsVersion: 99},
+	} {
+		seg.CollectionID, seg.PartitionID = 10, 1
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(seg)))
+	}
+	require.ErrorIs(t, m.ValidateSegmentStateBeforeCompleteCompactionMutation(&datapb.CompactionTask{
+		PlanID: 99, CollectionID: 10, Type: datapb.CompactionType_ClusteringCompaction,
+		InputSegments: []int64{100}, ResultSegments: []int64{202},
+	}), merr.ErrSegmentNotFound)
+	m.CompactionProtection = blockedCollectionCompaction{collectionID: 10}
+	started, err := m.HasClusteringPublicationStarted(ctx, 10, 99, []int64{100}, []int64{200, 201, 202})
+	require.NoError(t, err)
+	require.False(t, started)
+	for _, tc := range []struct {
+		name    string
+		inputs  []int64
+		results []int64
+	}{
+		{"retired input", []int64{100, 101}, []int64{200}},
+		{"no outputs and retired input", []int64{100}, nil},
+		{"different plan", []int64{100}, []int64{202}},
+		{"retired output", []int64{101}, []int64{200, 201}},
+		{"missing output", []int64{101}, []int64{200, 204}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := m.PublishClusteringSegments(ctx, 10, 99, tc.inputs, tc.results, func() error {
+				t.Fatal("obsolete plan must not publish partition stats")
+				return nil
+			})
+			require.ErrorIs(t, err, merr.ErrSegmentNotFound)
+			require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 101).GetState())
+			require.True(t, m.GetSegment(ctx, 200).GetIsInvisible())
+		})
+	}
+	// Sorting may legitimately leave no rows to publish. A live plan must
+	// still wait for the snapshot barrier before retiring its inputs.
+	require.ErrorIs(t, m.PublishClusteringSegments(ctx, 10, 99, []int64{101}, nil, nil), merr.ErrCompactionBlocked)
+	// Once a sibling has become visible, finish the transition even if the
+	// obsolete result appears first. Stats must never name the lost member.
+	err = m.PublishClusteringSegments(ctx, 10, 99, []int64{102}, []int64{201, 203, 200}, func() error {
+		t.Fatal("partially retired generation published partition stats")
+		return nil
+	})
+	require.ErrorIs(t, err, merr.ErrSegmentNotFound)
+	require.False(t, IsClusteringPublishUncertain(err))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 102).GetState())
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 201).GetState())
+	require.False(t, m.GetSegment(ctx, 200).GetIsInvisible())
+	m.CompactionProtection = nil
+	require.NoError(t, m.PublishClusteringSegments(ctx, 10, 99, []int64{101}, nil, nil))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 101).GetState())
+}
+
+func TestHasClusteringPublicationStarted_DurableOutput(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	result := &datapb.SegmentInfo{
+		ID: 200, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed, IsInvisible: true,
+	}
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(result)))
+	// A lost response can leave memory at the unpublished revision.
+	persisted := m.GetSegment(ctx, 200).Clone()
+	persisted.IsInvisible = false
+	persisted.PartitionStatsVersion = 99
+	for _, state := range []commonpb.SegmentState{commonpb.SegmentState_Flushed, commonpb.SegmentState_Dropped} {
+		persisted.State = state
+		require.NoError(t, metastore.AlterSegments(ctx, m.Catalog, []*datapb.SegmentInfo{persisted.SegmentInfo}))
+		started, err := m.HasClusteringPublicationStarted(ctx, 10, 99, nil, []int64{200})
+		require.NoError(t, err)
+		require.Equal(t, state == commonpb.SegmentState_Flushed, started)
+	}
+}
+
+func TestPublishClusteringSegments_EmptyResultRetry(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	inputs := []int64{100, 101}
+	for _, id := range inputs {
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, State: commonpb.SegmentState_Flushed, CollectionID: 10, PartitionID: 1, PartitionStatsVersion: 98,
+		})))
+	}
+	// The first chunk commits, but a response for the full write is lost.
+	var alter func(context.Context, metastore.GenericCatalog, []*datapb.SegmentInfo, ...metastore.BinlogsIncrement) error
+	patch := mockey.Mock(metastore.AlterSegments).Origin(&alter).To(
+		func(ctx context.Context, catalog metastore.GenericCatalog, segments []*datapb.SegmentInfo, increments ...metastore.BinlogsIncrement) error {
+			require.NoError(t, alter(ctx, catalog, segments[:1], increments...))
+			return merr.WrapErrIoFailedReason("second chunk failed")
+		}).Build()
+	err = m.PublishClusteringSegments(ctx, 10, 99, inputs, nil, nil)
+	patch.UnPatch()
+	require.True(t, IsClusteringPublishUncertain(err))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 100).GetState())
+	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 101).GetState())
+	started, err := m.HasClusteringPublicationStarted(ctx, 10, 99, inputs, nil)
+	require.NoError(t, err)
+	require.True(t, started)
+	started, err = m.HasClusteringPublicationStarted(ctx, 10, 98, inputs, nil)
+	require.NoError(t, err)
+	require.False(t, started)
+	require.ErrorIs(t, m.PublishClusteringSegments(ctx, 10, 98, inputs, nil, nil), merr.ErrSegmentNotFound)
+
+	// The plan may finish behind a later barrier. A failed stats write
+	// must remain retryable even after the last input has been retired.
+	m.CompactionProtection = blockedCollectionCompaction{collectionID: 10}
+	err = m.PublishClusteringSegments(ctx, 10, 99, inputs, nil, func() error {
+		return merr.WrapErrIoFailedReason("stats write failed")
+	})
+	require.True(t, IsClusteringPublishUncertain(err))
+	called := false
+	require.NoError(t, m.PublishClusteringSegments(ctx, 10, 99, inputs, nil, func() error {
+		called = true
+		return nil
+	}))
+	require.True(t, called)
+	for _, id := range inputs {
+		input := m.GetSegment(ctx, id)
+		require.True(t, retiredByEmptyClustering(input.SegmentInfo, 99))
+		require.Equal(t, int64(98), input.GetLastPartitionStatsVersion())
+	}
+}
+
+func TestPublishClusteringSegmentsPartialRecoveryResumesRetirement(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	// Simulate crash mid-chunked retirement: result 200 is already visible,
+	// input 100 was already dropped, and input 101 is still Flushed.
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 100, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Dropped,
+	})))
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 101, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+	})))
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 200, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed, IsInvisible: false, PartitionStatsVersion: 99,
+	})))
+
+	taskProto := &datapb.CompactionTask{
+		PlanID:         99,
+		CollectionID:   10,
+		PartitionID:    1,
+		Type:           datapb.CompactionType_ClusteringCompaction,
+		State:          datapb.CompactionTaskState_indexing,
+		InputSegments:  []int64{100, 101},
+		ResultSegments: []int64{200},
+	}
+	// Recovery validation must NOT treat already-dropped input 100 as ErrSegmentNotFound
+	// when result segment 200 is already visible.
+	require.NoError(t, m.ValidateSegmentStateBeforeCompleteCompactionMutation(taskProto))
+
+	// Even with a later snapshot barrier installed, resuming PublishClusteringSegments
+	// must finish retiring remaining input 101 instead of leaving dual generations.
+	m.CompactionProtection = blockedCollectionCompaction{collectionID: 10}
+	require.NoError(t, m.PublishClusteringSegments(ctx, 10, 99, []int64{100, 101}, []int64{200}, nil))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(101).GetState())
+}
+
+func TestApplySegmentChangesPreservesErrCompactionBlocked(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	g := NewTestGroup()
+	g.Source = model.SegmentChangeSourceMixCompaction
+	require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
+	g = g.Clone()
+	g.State = model.SegmentChangeStateReady
+	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, g))
+	committed := g.Clone()
+	committed.CommitTS = 99
+	committed.State = model.SegmentChangeStateCommitted
+
+	m.CompactionProtection = blockedCollectionCompaction{collectionID: g.CollectionID}
+	err = m.UpdateSegmentsInfoAndChangeGroups(ctx, []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(committed)})
+	require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+}
+
+func TestPublishClusteringSegments_SnapshotBetweenAttempts(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		committed int
+		failRead  bool
+	}{
+		{"partial outputs", 1, false},
+		{"partial retirements", 3, false},
+		{"lost write and read responses", 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m, err := NewMemoryMeta(t)
+			require.NoError(t, err)
+			inputs, outputs := []int64{100, 101}, []int64{200, 201}
+			for _, id := range []int64{100, 101, 200, 201} {
+				require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+					ID: id, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+					CreatedByCompaction: id >= 200, IsInvisible: id >= 200,
+				})))
+			}
+			candidates := func() []int64 {
+				var ids []int64
+				for _, s := range m.SnapshotCandidateSegments(10) {
+					ids = append(ids, s.GetID())
+				}
+				return ids
+			}
+			var alter func(context.Context, metastore.GenericCatalog, []*datapb.SegmentInfo, ...metastore.BinlogsIncrement) error
+			write := mockey.Mock(metastore.AlterSegments).Origin(&alter).To(
+				func(ctx context.Context, cat metastore.GenericCatalog, segs []*datapb.SegmentInfo, increments ...metastore.BinlogsIncrement) error {
+					require.NoError(t, alter(ctx, cat, segs[:tc.committed], increments...))
+					return merr.WrapErrIoFailedReason("lost response")
+				}).Build()
+			func() {
+				defer write.UnPatch()
+				if tc.failRead {
+					read := mockey.Mock(metastore.ListValues[*datapb.SegmentInfo]).Return(nil, merr.ErrServiceUnavailable).Build()
+					defer read.UnPatch()
+				}
+				err = m.PublishClusteringSegments(ctx, 10, 99, inputs, outputs, nil)
+			}()
+			require.True(t, IsClusteringPublishUncertain(err))
+			require.ElementsMatch(t, inputs, candidates())
+
+			m.CompactionProtection = blockedCollectionCompaction{segmentID: 101}
+			if tc.failRead {
+				read := mockey.Mock(mockey.GetMethod(m.Catalog, "Get")).Return(nil, metastore.Revision(0), merr.ErrServiceUnavailable).Build()
+				err = m.PublishClusteringSegments(ctx, 10, 99, inputs, outputs, nil)
+				read.UnPatch()
+				require.True(t, IsClusteringPublishUncertain(err))
+				require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+				require.ElementsMatch(t, inputs, candidates())
+			}
+			require.NoError(t, m.PublishClusteringSegments(ctx, 10, 99, inputs, outputs, nil))
+			require.ElementsMatch(t, outputs, candidates())
+		})
+	}
+}
+
+func TestPublishClusteringSegmentsPartialOutputChunksAndErrorClassification(t *testing.T) {
+	t.Run("crash between output chunks resumes under snapshot barrier without dual generations", func(t *testing.T) {
+		ctx := t.Context()
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		// Simulate crash between output chunks: output 200 is already visible,
+		// output 201 is still invisible, and inputs 100 & 101 are still Flushed.
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 100, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		})))
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 101, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		})))
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 200, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+			CreatedByCompaction: true, IsInvisible: false, PartitionStatsVersion: 99,
+		})))
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 201, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+			CreatedByCompaction: true, IsInvisible: true,
+		})))
+
+		// Even with an active batch snapshot barrier, partial publication must finish
+		// flipping output 201 visible and dropping inputs 100 & 101.
+		m.CompactionProtection = blockedCollectionCompaction{collectionID: 10}
+		require.NoError(t, m.PublishClusteringSegments(ctx, 10, 99, []int64{100, 101}, []int64{200, 201}, nil))
+
+		candidates := m.SnapshotCandidateSegments(10)
+		gotIDs := make([]int64, 0, len(candidates))
+		for _, seg := range candidates {
+			gotIDs = append(gotIDs, seg.GetID())
+		}
+		require.ElementsMatch(t, []int64{200, 201}, gotIDs, "snapshot candidates must contain only the complete output generation")
+		require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(100).GetState())
+		require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(101).GetState())
+	})
+
+	t.Run("preserves permanent and transient catalog error classification", func(t *testing.T) {
+		ctx := t.Context()
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 100, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		})))
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 200, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+			CreatedByCompaction: true, IsInvisible: true,
+		})))
+
+		permErr := merr.WrapErrDataIntegrityMsg("corrupt segment metadata")
+		permPatch := mockey.Mock(metastore.AlterSegments).Return(permErr).Build()
+		err = m.PublishClusteringSegments(ctx, 10, 99, []int64{100}, []int64{200}, nil)
+		permPatch.UnPatch()
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.False(t, merr.IsRetryableErr(err), "permanent catalog error must remain non-retryable")
+		require.Contains(t, err.Error(), "publishClusteringSegments AlterSegments")
+
+		transientErr := merr.WrapErrServiceUnavailableMsg("etcd unavailable")
+		transientPatch := mockey.Mock(metastore.AlterSegments).Return(transientErr).Build()
+		err = m.PublishClusteringSegments(ctx, 10, 99, []int64{100}, []int64{200}, nil)
+		transientPatch.UnPatch()
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.True(t, merr.IsRetryableErr(err), "transient catalog error must remain retryable")
+		require.False(t, IsClusteringPublishUncertain(err), "untouched catalog write must not be marked uncertain")
+	})
+
+	t.Run("marks uncertain on partial write, failed reconciliation, or onVisible error", func(t *testing.T) {
+		ctx := t.Context()
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		for _, seg := range []*datapb.SegmentInfo{
+			{ID: 100, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed},
+			{ID: 101, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed},
+			{ID: 200, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed, CreatedByCompaction: true, IsInvisible: true},
+		} {
+			require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(seg)))
+		}
+
+		// Case 1: reconciliation fails after AlterSegments error -> uncertain.
+		alterPatch := mockey.Mock(metastore.AlterSegments).Return(merr.WrapErrIoFailedReason("write err")).Build()
+		listPatch := mockey.Mock(metastore.ListValues[*datapb.SegmentInfo]).Return(nil, merr.ErrServiceUnavailable).Build()
+		err = m.PublishClusteringSegments(ctx, 10, 99, []int64{100, 101}, []int64{200}, nil)
+		listPatch.UnPatch()
+		alterPatch.UnPatch()
+		require.True(t, IsClusteringPublishUncertain(err))
+
+		// Case 2: output 200 is visible before the second input retirement fails.
+		var origAlter func(context.Context, metastore.GenericCatalog, []*datapb.SegmentInfo, ...metastore.BinlogsIncrement) error
+		partialPatch := mockey.Mock(metastore.AlterSegments).Origin(&origAlter).To(
+			func(callCtx context.Context, cat metastore.GenericCatalog, segs []*datapb.SegmentInfo, binlogs ...metastore.BinlogsIncrement) error {
+				require.NoError(t, origAlter(callCtx, cat, segs[:2], binlogs...))
+				return merr.WrapErrIoFailedReason("chunk 2 failed")
+			}).Build()
+		err = m.PublishClusteringSegments(ctx, 10, 99, []int64{100, 101}, []int64{200}, nil)
+		partialPatch.UnPatch()
+		require.True(t, IsClusteringPublishUncertain(err))
+		started, checkErr := m.HasClusteringPublicationStarted(ctx, 10, 99, []int64{100, 101}, []int64{200})
+		require.NoError(t, checkErr)
+		require.True(t, started)
+
+		// Case 3: retry converges remaining segment; failing onVisible must still be marked uncertain.
+		err = m.PublishClusteringSegments(ctx, 10, 99, []int64{100, 101}, []int64{200}, func() error {
+			return merr.WrapErrIoFailedReason("partition stats write failed")
+		})
+		require.True(t, IsClusteringPublishUncertain(err))
+	})
 }

@@ -18,12 +18,15 @@ package datacoord
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
@@ -33,7 +36,44 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+type mockeyCounterAllocator struct {
+	allocator.Allocator
+	counter atomic.Int64
+}
+
+func (*mockeyCounterAllocator) AllocID(context.Context) (typeutil.UniqueID, error) {
+	return 0, nil
+}
+
+func (*mockeyCounterAllocator) AllocTimestamp(context.Context) (typeutil.Timestamp, error) {
+	return 0, nil
+}
+
+func (*mockeyCounterAllocator) AllocN(int64) (typeutil.UniqueID, typeutil.UniqueID, error) {
+	return 0, 0, nil
+}
+
+func newMockeyCounterAllocator(t *testing.T) allocator.Allocator {
+	t.Helper()
+	alloc := &mockeyCounterAllocator{}
+	idPatch := mockey.Mock((*mockeyCounterAllocator).AllocID).To(func(a *mockeyCounterAllocator, _ context.Context) (typeutil.UniqueID, error) {
+		return a.counter.Add(1), nil
+	}).Build()
+	t.Cleanup(func() { idPatch.UnPatch() })
+	tsPatch := mockey.Mock((*mockeyCounterAllocator).AllocTimestamp).To(func(a *mockeyCounterAllocator, _ context.Context) (typeutil.Timestamp, error) {
+		return uint64(a.counter.Add(1)), nil
+	}).Build()
+	t.Cleanup(func() { tsPatch.UnPatch() })
+	nPatch := mockey.Mock((*mockeyCounterAllocator).AllocN).To(func(a *mockeyCounterAllocator, n int64) (typeutil.UniqueID, typeutil.UniqueID, error) {
+		v := a.counter.Add(n)
+		return v, v + n, nil
+	}).Build()
+	t.Cleanup(func() { nPatch.UnPatch() })
+	return alloc
+}
 
 // seedPublishMeta builds a meta with one staged member (1001, IsInvisible=true,
 // with binlogs) and one visible superseded parent (2001), plus the group in
@@ -85,11 +125,11 @@ func TestSnapshotCandidatesAndPublishShareOneMetadataBoundary(t *testing.T) {
 	protection := snapshot.CreateTestSnapshotMetaLoaded(t)
 	m.CompactionProtection = protection
 	protection.SetSnapshotPending(10)
-	require.ErrorIs(t, m.CommitSegmentChangeGroupForTest(ctx, ready, 1), merr.ErrServiceUnavailable,
+	require.ErrorIs(t, m.CommitSegmentChangeGroupForTest(ctx, ready, 1), merr.ErrCompactionBlocked,
 		"the final metadata write must honor snapshot protection even after publish preflight")
 	require.Equal(t, []int64{2001}, ids())
 	protection.ClearSnapshotPending(10)
-	require.NoError(t, m.PublishGroup(ctx, ready, meta.NewMockAllocator(t)))
+	require.NoError(t, m.PublishGroup(ctx, ready, newMockeyCounterAllocator(t)))
 	require.Equal(t, []int64{1001}, ids(), "snapshot must include the committed replacement")
 }
 

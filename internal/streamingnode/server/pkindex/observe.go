@@ -132,7 +132,10 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 		// handover of the vchannel covers the flush, see RequestFlush.
 		r.m.RequestFlush(msg.VChannel(), msg.TimeTick())
 		return nil, nil
-	case message.MessageTypeFlushAll:
+	case message.MessageTypeFlushAll, message.MessageTypeCreateAllSnapshots:
+		if msg.MessageType() == message.MessageTypeCreateAllSnapshots && !msg.IsPChannelLevel() {
+			return nil, nil
+		}
 		// A flush of the cluster is broadcast to the control channel of every
 		// pchannel, so it flushes every vchannel of this pchannel.
 		r.m.RequestFlushAll(msg.TimeTick())

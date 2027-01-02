@@ -23,20 +23,29 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -788,4 +797,226 @@ func TestValidateRestoreSnapshotResources_MultiplePartitionsAndIndexes(t *testin
 	err := newDDLCallbacks(server).ValidateRestoreSnapshotResources(ctx, 100, snapshotData)
 
 	assert.NoError(t, err)
+}
+
+type batchSnapshotAllocator struct{ allocator.Allocator }
+
+type testBatchCatalog struct {
+	metastore.GenericCatalog
+	jobs map[int64]*datapb.BatchSnapshotJob
+}
+
+func (c *testBatchCatalog) List(_ context.Context, t *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	if t != metastore.BatchSnapshotJobType {
+		return metastore.ListResult{}, nil
+	}
+	out := make([]any, 0, len(c.jobs))
+	for _, j := range c.jobs {
+		out = append(out, proto.Clone(j).(*datapb.BatchSnapshotJob))
+	}
+	return metastore.ListResult{Values: out}, nil
+}
+
+func (c *testBatchCatalog) Update(_ context.Context, actions ...metastore.UpdateAction) error {
+	for _, a := range actions {
+		if job, ok := a.Entry.(*datapb.BatchSnapshotJob); ok {
+			if c.jobs == nil {
+				c.jobs = make(map[int64]*datapb.BatchSnapshotJob)
+			}
+			c.jobs[job.GetJobId()] = proto.Clone(job).(*datapb.BatchSnapshotJob)
+		}
+	}
+	return nil
+}
+
+func TestDDLCallbacks_CreateAllSnapshotsReplicated(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	catalog := &testBatchCatalog{}
+	jobs, err := snapshot.NewBatchSnapshotMeta(ctx, catalog)
+	require.NoError(t, err)
+	s := &Server{meta: meta.NewMetaWithCollections()}
+	s.batchSnapshotManager = snapshot.NewBatchSnapshotManager(ctx, jobs, s.meta, nil)
+	defer s.batchSnapshotManager.Close()
+	c := newDDLCallbacks(s)
+	control := funcutil.GetControlChannel("local0")
+	body := &message.CreateAllSnapshotsMessageBody{
+		Name: "nightly", Description: "backup", CompactionProtectionSeconds: 600,
+		TotalCollections: 2, ExcludedRestoreIds: []int64{10, 40}, DeadlineTime: 123456789,
+	}
+	admission := func(id int64) message.BroadcastResultCreateAllSnapshotsMessageV2 {
+		msg := message.NewCreateAllSnapshotsMessageBuilderV2().
+			WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: id}).WithBody(body).
+			WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"local0", "local1"}, ControlChannel: control},
+				message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast()
+		return message.BroadcastResultCreateAllSnapshotsMessageV2{
+			Message: message.MustAsBroadcastCreateAllSnapshotsMessageV2(msg),
+			Results: map[string]*message.AppendResult{
+				control:  {TimeTick: 101, LastConfirmedMessageID: rmq.NewRmqID(5)},
+				"local1": {TimeTick: 203, LastConfirmedMessageID: rmq.NewRmqID(7)},
+			},
+		}
+	}
+	// A replica has no reservation and uses its own physical channels.
+	first := admission(42)
+	require.NoError(t, c.CreateAllSnapshotsV2AckCallback(ctx, first))
+	job := jobs.GetJob(42)
+	require.True(t, job.GetReplicated())
+	require.Equal(t, body.Name, job.SnapshotName)
+	require.Equal(t, body.Description, job.Description)
+	require.Equal(t, body.CompactionProtectionSeconds, job.CompactionProtectionSeconds)
+	require.Equal(t, body.DeadlineTime, job.DeadlineTime)
+	require.Equal(t, body.TotalCollections, job.TotalCollections)
+	require.Equal(t, body.ExcludedRestoreIds, job.ExcludedRestoreIds)
+	require.EqualValues(t, 101, job.CchannelFreezeTs)
+	require.Len(t, job.PchannelFences, 2)
+	require.Equal(t, "local1", job.PchannelFences[1].Pchannel)
+	require.EqualValues(t, 203, job.PchannelFences[1].TimeTick)
+	require.Equal(t, adaptor.MustGetMQWrapperIDFromMessage(rmq.NewRmqID(7)).Serialize(), job.PchannelFences[1].MsgId)
+	body.Chunk = &messagespb.BatchSnapshotChunk{Last: true, Skipped: 2}
+	require.ErrorIs(t, c.CreateAllSnapshotsV2AckCallback(ctx, admission(42)), merr.ErrDataIntegrity)
+	page := message.NewCreateAllSnapshotsMessageBuilderV2().
+		WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 42}).
+		WithBody(&message.CreateAllSnapshotsMessageBody{Chunk: body.Chunk}).WithBroadcast([]string{control}).MustBuildBroadcast()
+	require.NoError(t, c.CreateAllSnapshotsV2AckCallback(ctx, message.BroadcastResultCreateAllSnapshotsMessageV2{
+		Message: message.MustAsBroadcastCreateAllSnapshotsMessageV2(page),
+	}))
+	require.NoError(t, c.CreateAllSnapshotsV2AckCallback(ctx, first))
+	require.EqualValues(t, 2, jobs.GetJob(42).SkippedCollections)
+	require.Equal(t, datapb.BatchSnapshotJobState_BatchSnapshotJobCompleted, jobs.GetJob(42).State)
+	body.Chunk, body.Name = nil, ""
+	require.ErrorIs(t, c.CreateAllSnapshotsV2AckCallback(ctx, admission(43)), merr.ErrDataIntegrity)
+	require.Nil(t, jobs.GetJob(43))
+	body.Name, body.ExcludedRestoreIds = "unordered", []int64{40, 10}
+	require.ErrorIs(t, c.CreateAllSnapshotsV2AckCallback(ctx, admission(43)), merr.ErrDataIntegrity)
+	body.ExcludedRestoreIds = nil
+	body.Name, body.TotalCollections = "empty", 0
+	require.NoError(t, c.CreateAllSnapshotsV2AckCallback(ctx, admission(43)))
+	empty := jobs.GetJob(43)
+	require.Equal(t, datapb.BatchSnapshotJobState_BatchSnapshotJobCompleted, empty.GetState())
+	require.EqualValues(t, 100, empty.Progress)
+	require.Zero(t, jobs.ActiveCount())
+}
+
+func TestDDLCallbacks_CreateAllSnapshots_Fences(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	cat := &testBatchCatalog{}
+	jobs, err := snapshot.NewBatchSnapshotMeta(ctx, cat)
+	require.NoError(t, err)
+	s := &Server{meta: meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 10})}
+	s.batchSnapshotManager = snapshot.NewBatchSnapshotManager(ctx, jobs, s.meta, nil)
+	c := newDDLCallbacks(s)
+	registry.ResetRegistration()
+	defer registry.ResetRegistration()
+	c.RegisterSnapshotCallbacks()
+	msg := message.NewCreateAllSnapshotsMessageBuilderV2().WithUnreplicable().WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 42}).WithBody(&message.CreateAllSnapshotsMessageBody{}).WithClusterLevelBroadcast(message.ClusterChannels{
+		Channels:       []string{"p0", "p1"},
+		ControlChannel: funcutil.GetControlChannel("p0"),
+	}, message.OptBuildBroadcastAckMode(message.BroadcastAckModeNone)).MustBuildBroadcast()
+	result := message.BroadcastResultCreateAllSnapshotsMessageV2{
+		Message: message.MustAsBroadcastCreateAllSnapshotsMessageV2(msg),
+		Results: map[string]*message.AppendResult{"p1": {TimeTick: 200, LastConfirmedMessageID: rmq.NewRmqID(22)}},
+	}
+	require.ErrorIs(t, c.CreateAllSnapshotsV2AckCallback(ctx, result), merr.ErrDataIntegrity)
+	result.Results[funcutil.GetControlChannel("p0")] = &message.AppendResult{TimeTick: 100, LastConfirmedMessageID: rmq.NewRmqID(11)}
+	business := result.Results["p1"]
+	delete(result.Results, "p1")
+	require.ErrorIs(t, c.CreateAllSnapshotsV2AckCallback(ctx, result), merr.ErrDataIntegrity)
+	result.Results["p1"] = &message.AppendResult{TimeTick: 22}
+	require.ErrorIs(t, c.CreateAllSnapshotsV2AckCallback(ctx, result), merr.ErrDataIntegrity)
+	require.Nil(t, jobs.GetJob(42))
+	require.NoError(t, s.batchSnapshotManager.ReservePreBroadcastJob(ctx, &datapb.BatchSnapshotJob{
+		JobId:        42,
+		SnapshotName: "batch",
+		State:        datapb.BatchSnapshotJobState_BatchSnapshotJobPending,
+		StartTime:    1111,
+		DeadlineTime: 9999,
+	}))
+	result.Results["p1"] = business
+	require.NoError(t, registry.CallMessageAckCallback(ctx, result.Message.BroadcastMessage(), result.Results))
+	job := jobs.GetJob(42)
+	require.NotNil(t, job)
+	assert.Equal(t, datapb.BatchSnapshotJobState_BatchSnapshotJobPending, job.State)
+	assert.EqualValues(t, 1111, job.StartTime, "ACK activation must preserve pre-broadcast StartTime")
+	assert.Greater(t, job.DeadlineTime, uint64(9999), "ACK activation must replace short pre-broadcast lease with full job timeout")
+	assert.EqualValues(t, 100, job.CchannelFreezeTs)
+	assert.EqualValues(t, 1, job.TotalCollections)
+	require.Len(t, job.PchannelFences, 2)
+	assert.Equal(t, "p0", job.PchannelFences[0].Pchannel)
+	assert.Equal(t, adaptor.MustGetMQWrapperIDFromMessage(rmq.NewRmqID(11)).Serialize(), job.PchannelFences[0].MsgId)
+	assert.Equal(t, "p1", job.PchannelFences[1].Pchannel)
+	result.Results = nil
+	require.NoError(t, c.CreateAllSnapshotsV2AckCallback(ctx, result))
+	assert.True(t, proto.Equal(job, jobs.GetJob(42)))
+	// Checker expiration after ACK activation must NOT overwrite the activated job.
+	require.NoError(t, s.batchSnapshotManager.ExpirePreBroadcastJob(ctx, 42, 10000, "expired"))
+	assert.Equal(t, datapb.BatchSnapshotJobState_BatchSnapshotJobPending, jobs.GetJob(42).State)
+	assert.EqualValues(t, 100, jobs.GetJob(42).CchannelFreezeTs)
+
+	// Legacy or malformed broadcast without JobId must not fail-loop ExclusiveCluster.
+	legacyMsg := message.NewCreateAllSnapshotsMessageBuilderV2().WithUnreplicable().WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 0}).WithBody(&message.CreateAllSnapshotsMessageBody{}).WithClusterLevelBroadcast(message.ClusterChannels{
+		Channels:       []string{"p0"},
+		ControlChannel: funcutil.GetControlChannel("p0"),
+	}, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
+	legacyResult := message.BroadcastResultCreateAllSnapshotsMessageV2{
+		Message: message.MustAsBroadcastCreateAllSnapshotsMessageV2(legacyMsg),
+	}
+	require.NoError(t, c.CreateAllSnapshotsV2AckCallback(ctx, legacyResult))
+	assert.Nil(t, jobs.GetJob(0))
+
+	// Pre-broadcast reservation (no fences yet) is activated in place by AckCallback.
+	require.NoError(t, s.batchSnapshotManager.ReservePreBroadcastJob(ctx, &datapb.BatchSnapshotJob{
+		JobId:        43,
+		SnapshotName: "pre",
+		State:        datapb.BatchSnapshotJobState_BatchSnapshotJobPending,
+	}))
+	preMsg := message.NewCreateAllSnapshotsMessageBuilderV2().WithUnreplicable().WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 43}).WithBody(&message.CreateAllSnapshotsMessageBody{}).WithClusterLevelBroadcast(message.ClusterChannels{
+		Channels:       []string{"p0"},
+		ControlChannel: funcutil.GetControlChannel("p0"),
+	}, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
+	preResult := message.BroadcastResultCreateAllSnapshotsMessageV2{
+		Message: message.MustAsBroadcastCreateAllSnapshotsMessageV2(preMsg),
+		Results: map[string]*message.AppendResult{
+			funcutil.GetControlChannel("p0"): {TimeTick: 150, LastConfirmedMessageID: rmq.NewRmqID(33)},
+		},
+	}
+	require.NoError(t, c.CreateAllSnapshotsV2AckCallback(ctx, preResult))
+	activated := jobs.GetJob(43)
+	require.NotNil(t, activated)
+	assert.EqualValues(t, 150, activated.CchannelFreezeTs)
+	assert.Len(t, activated.PchannelFences, 1)
+
+	// Replayed callback after a terminal job was recycled via watermark must NOT recreate it.
+	require.NoError(t, cat.Update(ctx, metastore.SaveBatchSnapshotJob(&datapb.BatchSnapshotJob{JobId: 0, CchannelFreezeTs: 200})))
+	reloadedJobs, err := snapshot.NewBatchSnapshotMeta(ctx, cat)
+	require.NoError(t, err)
+	c.BatchSnapshotManager = snapshot.NewBatchSnapshotManager(ctx, reloadedJobs, s.meta, nil)
+	replayMsg := message.NewCreateAllSnapshotsMessageBuilderV2().WithUnreplicable().WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 44}).WithBody(&message.CreateAllSnapshotsMessageBody{}).WithClusterLevelBroadcast(message.ClusterChannels{
+		Channels:       []string{"p0"},
+		ControlChannel: funcutil.GetControlChannel("p0"),
+	}, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
+	replayResult := message.BroadcastResultCreateAllSnapshotsMessageV2{
+		Message: message.MustAsBroadcastCreateAllSnapshotsMessageV2(replayMsg),
+		Results: map[string]*message.AppendResult{
+			funcutil.GetControlChannel("p0"): {TimeTick: 200, LastConfirmedMessageID: rmq.NewRmqID(44)},
+		},
+	}
+	require.NoError(t, c.CreateAllSnapshotsV2AckCallback(ctx, replayResult))
+	assert.Nil(t, reloadedJobs.GetJob(44), "replayed WAL callback below processed freezeTs watermark must not recreate job")
+
+	// Late ACK arriving after an expired pre-broadcast reservation was recycled
+	// (even with CchannelFreezeTs higher than any watermark) must NOT resurrect it.
+	lateMsg := message.NewCreateAllSnapshotsMessageBuilderV2().WithUnreplicable().WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 45}).WithBody(&message.CreateAllSnapshotsMessageBody{}).WithClusterLevelBroadcast(message.ClusterChannels{
+		Channels:       []string{"p0"},
+		ControlChannel: funcutil.GetControlChannel("p0"),
+	}, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
+	lateResult := message.BroadcastResultCreateAllSnapshotsMessageV2{
+		Message: message.MustAsBroadcastCreateAllSnapshotsMessageV2(lateMsg),
+		Results: map[string]*message.AppendResult{
+			funcutil.GetControlChannel("p0"): {TimeTick: 999999, LastConfirmedMessageID: rmq.NewRmqID(45)},
+		},
+	}
+	require.NoError(t, c.CreateAllSnapshotsV2AckCallback(ctx, lateResult))
+	assert.Nil(t, reloadedJobs.GetJob(45), "late ACK for missing/recycled pre-broadcast reservation must not resurrect job")
 }

@@ -60,12 +60,27 @@ func HasLivePKIndex(m *IndexMeta, collectionID int64) bool {
 	return slices.ContainsFunc(m.GetIndexesForCollection(collectionID, ""), IsPKIndex)
 }
 
+// errPKIndexUnsupported is a package-private marker attached by
+// ErrPKIndexRejects so callers can distinguish KV primary key index rejection
+// from unrelated ErrParameterInvalid failures via IsPKIndexRejection without
+// changing the merr code.
+var errPKIndexUnsupported = errors.New("operation unsupported on collection with primary key index")
+
+// IsPKIndexRejection reports whether err was originated by ErrPKIndexRejects
+// (as opposed to an unrelated ErrParameterInvalid error).
+func IsPKIndexRejection(err error) bool {
+	return errors.Is(err, errPKIndexUnsupported)
+}
+
 // ErrPKIndexRejects returns the Input error of an operation that adds or
 // copies rows without the writes of the WAL, on a collection with a primary
 // key index.
 func ErrPKIndexRejects(operation string, collectionID int64) error {
-	return merr.WrapErrParameterInvalidMsg("%s is not supported on collection %d, which has a %s index",
-		operation, collectionID, common.KVIndexType)
+	return merr.Mark(
+		merr.WrapErrParameterInvalidMsg("%s is not supported on collection %d, which has a %s index",
+			operation, collectionID, common.KVIndexType),
+		errPKIndexUnsupported,
+	)
 }
 
 // PKIndexStateOf turns the acks of a primary key index CreateIndex into the

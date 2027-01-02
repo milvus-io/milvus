@@ -18,6 +18,7 @@ package metacache
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -27,6 +28,11 @@ import (
 // block on DDL, and returned CollectionInfo values are immutable snapshots.
 type CollectionSource interface {
 	GetCollection(collectionID int64) (*CollectionInfo, bool)
+	CreatedCollectionCount() int
+	// FreezeRestorePublications orders batch admission with local restore
+	// completion. The caller already owns the cluster DDL resource key.
+	FreezeRestorePublications() func()
+	UnpublishedRestoreIDs() []int64
 	GetCollections() []*CollectionInfo
 	GetCollectionIDs() []int64
 	// GetCollectionByName resolves name in database dbName, aliases first,
@@ -130,9 +136,10 @@ func (h *CollectionHooks) NotifyAltered(old, updated *CollectionInfo) {
 // MetaTable; standalone DataCoord and tests fill it directly.
 type Collections struct {
 	CollectionHooks
-	writeMu     sync.Mutex // serializes Put / Remove so each event fires once
-	collections typeutil.ConcurrentMap[int64, *CollectionInfo]
-	databases   typeutil.ConcurrentMap[string, *DatabaseInfo]
+	createdCount atomic.Int64
+	writeMu      sync.Mutex // serializes Put / Remove so each event fires once
+	collections  typeutil.ConcurrentMap[int64, *CollectionInfo]
+	databases    typeutil.ConcurrentMap[string, *DatabaseInfo]
 }
 
 func NewCollections() *Collections {
@@ -143,6 +150,12 @@ func NewCollections() *Collections {
 func (s *Collections) Put(info *CollectionInfo) {
 	s.writeMu.Lock()
 	old, existed := s.collections.Get(info.ID)
+	if old.IsCreated() {
+		s.createdCount.Add(-1)
+	}
+	if info.IsCreated() {
+		s.createdCount.Add(1)
+	}
 	s.collections.Insert(info.ID, info)
 	s.writeMu.Unlock()
 	switch {
@@ -157,7 +170,10 @@ func (s *Collections) Put(info *CollectionInfo) {
 
 func (s *Collections) Remove(collectionID int64) {
 	s.writeMu.Lock()
-	_, removed := s.collections.GetAndRemove(collectionID)
+	old, removed := s.collections.GetAndRemove(collectionID)
+	if old.IsCreated() {
+		s.createdCount.Add(-1)
+	}
 	s.writeMu.Unlock()
 	if removed {
 		s.NotifyRemoved(collectionID)
@@ -166,6 +182,26 @@ func (s *Collections) Remove(collectionID int64) {
 
 func (s *Collections) GetCollection(collectionID int64) (*CollectionInfo, bool) {
 	return s.collections.Get(collectionID)
+}
+
+func (s *Collections) CreatedCollectionCount() int {
+	return int(s.createdCount.Load())
+}
+
+func (s *Collections) FreezeRestorePublications() func() {
+	s.writeMu.Lock()
+	return s.writeMu.Unlock
+}
+
+func (s *Collections) UnpublishedRestoreIDs() []int64 {
+	var ids []int64
+	s.collections.Range(func(id int64, c *CollectionInfo) bool {
+		if c.IsRestoring() || c.IsRestoreFailed() {
+			ids = append(ids, id)
+		}
+		return true
+	})
+	return ids
 }
 
 func (s *Collections) GetCollections() []*CollectionInfo {

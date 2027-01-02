@@ -68,6 +68,76 @@ func (node *Proxy) CreateSnapshot(ctx context.Context, req *milvuspb.CreateSnaps
 	return t.Result(), nil
 }
 
+func (node *Proxy) CreateAllSnapshots(ctx context.Context, req *milvuspb.CreateAllSnapshotsRequest) (*milvuspb.CreateAllSnapshotsResponse, error) {
+	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-CreateAllSnapshots")
+	defer sp.End()
+
+	log := mlog.With(
+		mlog.String("snapshotName", req.GetName()),
+	)
+
+	method := "CreateAllSnapshots"
+	tr := timerecord.NewTimeRecorder(method)
+	log.Info(ctx, rpcReceived(method))
+
+	t := NewCreateAllSnapshotsTask(ctx, node, req)
+
+	err := node.sched.DdQueue.Enqueue(t)
+	if err != nil {
+		log.Warn(ctx, "CreateAllSnapshots failed to Enqueue",
+			mlog.Err(err))
+		return &milvuspb.CreateAllSnapshotsResponse{Status: merr.Status(err)}, nil
+	}
+
+	if err := t.WaitToFinish(); err != nil {
+		log.Warn(ctx, "CreateAllSnapshots failed to WaitToFinish",
+			mlog.Err(err))
+		resp := &milvuspb.CreateAllSnapshotsResponse{Status: merr.Status(err)}
+		if res := t.Result(); res != nil && res.GetJobId() > 0 {
+			resp.JobId = res.GetJobId()
+		}
+		return resp, nil
+	}
+
+	metrics.ProxyReqLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
+	return t.Result(), nil
+}
+
+func (node *Proxy) GetCreateAllSnapshotsState(ctx context.Context, req *milvuspb.GetCreateAllSnapshotsStateRequest) (*milvuspb.GetCreateAllSnapshotsStateResponse, error) {
+	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-GetCreateAllSnapshotsState")
+	defer sp.End()
+
+	log := mlog.With(
+		mlog.Int64("jobID", req.GetJobId()),
+	)
+
+	method := "GetCreateAllSnapshotsState"
+	tr := timerecord.NewTimeRecorder(method)
+	log.Info(ctx, rpcReceived(method))
+
+	t := NewGetCreateAllSnapshotsStateTask(ctx, node, req)
+
+	err := node.sched.DdQueue.Enqueue(t)
+	if err != nil {
+		log.Warn(ctx, "GetCreateAllSnapshotsState failed to Enqueue",
+			mlog.Err(err))
+		return &milvuspb.GetCreateAllSnapshotsStateResponse{
+			Status: merr.Status(err),
+		}, nil
+	}
+
+	if err := t.WaitToFinish(); err != nil {
+		log.Warn(ctx, "GetCreateAllSnapshotsState failed to WaitToFinish",
+			mlog.Err(err))
+		return &milvuspb.GetCreateAllSnapshotsStateResponse{
+			Status: merr.Status(err),
+		}, nil
+	}
+
+	metrics.ProxyReqLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
+	return t.Result(), nil
+}
+
 func (node *Proxy) DropSnapshot(ctx context.Context, req *milvuspb.DropSnapshotRequest) (*commonpb.Status, error) {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-DropSnapshot")
 	defer sp.End()

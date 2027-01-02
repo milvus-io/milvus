@@ -181,7 +181,7 @@ A segment is inlined if and only if **all** conditions hold:
 2. `StorageVersion == StorageV3` and `SegmentLevel != L0`.
 3. Manifest descriptor names a non-empty base path and committed revision `> 0`.
 4. `len(Statslogs) == 0 && len(Bm25Statslogs) == 0 && len(Deltalogs) == 0` (freshly flushed V3 segments may still carry insert binlog summaries in DataCoord memory, which can be omitted because the pinned native manifest identifies column files; explicit delta/stats/BM25 logs require `.avro`).
-5. `ManifestHasIndex != nil` and `len(IndexFiles) == 0` (any explicit legacy etcd-only, unpublished, or no-artifact index falls back to `.avro`).
+5. `ManifestHasIndex != nil` and `len(IndexFiles) == 0`. New snapshots omit finished builds without files and retain their collection index definitions. Explicit catalog files and historical fileless records still require `.avro`.
 6. Every `TextIndexFiles` path lives under `_stats/text_index.` and every `JsonKeyIndexFiles` path lives under `_stats/json_stats.`.
 7. Non-empty `StartPosition.ChannelName` and `DmlPosition.ChannelName` match `segment.ChannelName`.
 

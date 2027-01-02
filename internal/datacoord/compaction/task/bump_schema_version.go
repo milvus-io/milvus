@@ -334,6 +334,9 @@ func (t *BumpSchemaVersionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			return
 		}
 		err = t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
+		if meta.IsTransientSnapshotCompactionBlock(err) {
+			return
+		}
 		if err != nil {
 			if saveErr := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error())); saveErr != nil {
 				log.Warn(context.TODO(), "bumpSchemaVersionTask failed to setState failed", mlog.Err(saveErr))

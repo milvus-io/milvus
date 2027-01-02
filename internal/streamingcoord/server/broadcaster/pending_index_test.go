@@ -85,6 +85,63 @@ func TestPendingBroadcastLifecycle(t *testing.T) {
 	require.False(t, recovered.HasPendingBroadcast(42))
 }
 
+func TestPendingBroadcastBatchSnapshotHandoff(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
+	ctx := t.Context()
+	cut := func(id uint64) message.BroadcastMutableMessage {
+		return message.NewCreateAllSnapshotsMessageBuilderV2().
+			WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 42}).
+			WithBody(&message.CreateAllSnapshotsMessageBody{Name: "nightly"}).
+			WithClusterLevelBroadcast(message.ClusterChannels{
+				Channels: []string{"p0", "p1"}, ControlChannel: "p0_vcchan",
+			}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().WithBroadcastID(id)
+	}
+	var persisted *streamingpb.BroadcastTask
+	fail := false
+	defer mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).To(func(_ context.Context, _ uint64, task *streamingpb.BroadcastTask) error {
+		if fail {
+			return context.Canceled
+		}
+		persisted = proto.CloneOf(task)
+		return nil
+	}).Build().UnPatch()
+	bm := newBroadcastTaskManager(nil)
+	defer bm.Close()
+	const kind = message.MessageTypeCreateAllSnapshots
+	first, created := bm.getOrAddBroadcastTask(ctx, cut(1), 1, bm.resourceKeyLocker.Lock(message.NewExclusiveClusterResourceKey()))
+	require.True(t, created)
+	require.True(t, bm.HasPendingBroadcast(0, kind))
+	require.False(t, bm.HasPendingBroadcast(42, kind))
+	require.NoError(t, first.InitializeRecovery(ctx))
+	require.NoError(t, first.MarkAckCallbackDone(ctx))
+	require.False(t, bm.HasPendingBroadcast(0, kind))
+	require.NoError(t, bm.Ack(ctx, schemaTestAck(cut(2), "p1", 120), nil))
+	require.True(t, bm.HasPendingBroadcast(0, kind))
+	recovered := newBroadcastTaskManager([]*streamingpb.BroadcastTask{persisted})
+	defer recovered.Close()
+	require.True(t, recovered.HasPendingBroadcast(0, kind))
+	task, ok := recovered.getBroadcastTaskByID(2)
+	require.True(t, ok)
+	fail = true
+	require.ErrorIs(t, task.MarkAckCallbackDone(ctx), context.Canceled)
+	require.True(t, recovered.HasPendingBroadcast(0, kind))
+	fail = false
+	require.NoError(t, recovered.Ack(ctx, schemaTestAck(cut(4), "p1", 130), nil))
+	require.NoError(t, task.MarkAckCallbackDone(ctx))
+	require.True(t, recovered.HasPendingBroadcast(0, kind), "an earlier callback must not release a later barrier")
+	later, ok := recovered.getBroadcastTaskByID(4)
+	require.True(t, ok)
+	require.NoError(t, later.MarkAckCallbackDone(ctx))
+	require.False(t, recovered.HasPendingBroadcast(0, kind))
+	page := message.NewCreateAllSnapshotsMessageBuilderV2().
+		WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 42}).
+		WithBody(&message.CreateAllSnapshotsMessageBody{}).
+		WithBroadcast([]string{"p0_vcchan"}).MustBuildBroadcast().WithBroadcastID(3)
+	require.NoError(t, recovered.Ack(ctx, schemaTestAck(page, "p0_vcchan", 140), nil))
+	require.False(t, recovered.HasPendingBroadcast(0, kind))
+}
+
 func TestPendingCommitImportAckTimeTick(t *testing.T) {
 	paramtable.Init()
 	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))

@@ -143,8 +143,8 @@ func NewManager(config ManagerConfig) *Manager {
 }
 
 // ObserveMessage copies one ordered WAL message into the summary without
-// retaining its source handle. Size thresholds, AlterWAL and FlushAll schedule
-// asynchronous writes.
+// retaining its source handle. Size thresholds and PChannel flush boundaries
+// schedule asynchronous writes.
 // DDL messages preserve the history of previously committed requests.
 func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessage) {
 	_ = m.observeMessage(ctx, msg, m.reportTerminalError)
@@ -240,7 +240,8 @@ func (m *Manager) observeMessage(ctx context.Context, msg message.ImmutableMessa
 		m.dispatchTransformMessageLocked(msg, entry, entryBytes)
 	}
 	typ := msg.MessageType()
-	flush := typ == message.MessageTypeAlterWAL || typ == message.MessageTypeFlushAll
+	flush := typ == message.MessageTypeAlterWAL || typ == message.MessageTypeFlushAll ||
+		(typ == message.MessageTypeCreateAllSnapshots && msg.IsPChannelLevel())
 	if flush && len(m.pending) == 0 {
 		// A payload-free marker can arrive after its last record was sealed.
 		// Tie its acknowledgement to that chunk, independently of later records.
@@ -763,6 +764,33 @@ func (m *Manager) LatestCoveredTimeTick() uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.latestCoveredTimeTick
+}
+
+// IsTransformRangeEmpty proves (after, through] contains no Deletes without
+// reading objects. Missing or retired history must take the normal L0 path.
+func (m *Manager) IsTransformRangeEmpty(vc string, after, through uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	floor := max(m.initialCoverageFloorLocked(), m.manifest.GetTransformFastForwardTimeTick()[vc])
+	if m.terminalErr != nil || after < floor || through > m.readableThrough {
+		return false
+	}
+	var stats TransformStats
+	stats.add(m.pendingTransforms[vc], after, through)
+	for _, chunk := range m.pendingSealed {
+		stats.add(chunk.Transforms[vc], after, through)
+	}
+	// Most idle channels have no newer durable records. Avoid scanning the
+	// full manifest for each of them on a PChannel-wide snapshot.
+	if stats.UpperBytes == 0 && m.durableFrontiers[vc] > after {
+		for _, chunk := range m.chunkIndex.snapshot(after, through) {
+			stats.add(vchannelChunkIndex(chunk.PChannelSummaryChunkIndexEntry, vc).GetTransform(), after, through)
+			if stats.UpperBytes > 0 {
+				return false
+			}
+		}
+	}
+	return stats.UpperBytes == 0
 }
 
 // vchannelChunkIndex returns a chunk's index entry of one vchannel, or nil.

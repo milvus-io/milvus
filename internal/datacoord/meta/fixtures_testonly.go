@@ -162,10 +162,10 @@ func (m *MockBroadcastAPIImpl) Close() {
 	}
 }
 
-// captureBroadcastAPI is a BroadcastAPI mock that records the message passed
-// to Broadcast so a test can assert its broadcast target vchannels.
+// CaptureBroadcastAPI records the submitted message and resource release.
 type CaptureBroadcastAPI struct {
 	Captured message.BroadcastMutableMessage
+	Closed   atomic.Bool
 }
 
 func (c *CaptureBroadcastAPI) Broadcast(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
@@ -173,7 +173,9 @@ func (c *CaptureBroadcastAPI) Broadcast(_ context.Context, msg message.Broadcast
 	return &types.BroadcastAppendResult{BroadcastID: 1}, nil
 }
 
-func (c *CaptureBroadcastAPI) Close() {}
+func (c *CaptureBroadcastAPI) Close() {
+	c.Closed.Store(true)
+}
 
 // withSegmentIndexManifestWrites flips
 // dataCoord.index.writeSegmentIndexToManifest for one test and restores it
@@ -1554,6 +1556,14 @@ func (s *MockMixCoord) ManualUpdateCurrentTarget(ctx context.Context, collection
 
 // Snapshot related methods
 func (s *MockMixCoord) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotRequest) (*commonpb.Status, error) {
+	panic("implement me")
+}
+
+func (s *MockMixCoord) CreateAllSnapshots(ctx context.Context, req *datapb.CreateAllSnapshotsRequest) (*datapb.CreateAllSnapshotsResponse, error) {
+	panic("implement me")
+}
+
+func (s *MockMixCoord) GetCreateAllSnapshotsState(ctx context.Context, req *datapb.GetCreateAllSnapshotsStateRequest) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
 	panic("implement me")
 }
 

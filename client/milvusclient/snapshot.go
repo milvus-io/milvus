@@ -38,6 +38,55 @@ func (c *Client) CreateSnapshot(ctx context.Context, opt CreateSnapshotOption, c
 	})
 }
 
+// CreateAllSnapshots submits an asynchronous snapshot job across all databases.
+// A duplicate name or an uncertain submission can return a positive job ID
+// alongside an error. Query that job before submitting another request.
+func (c *Client) CreateAllSnapshots(ctx context.Context, opt CreateAllSnapshotsOption, callOptions ...grpc.CallOption) (int64, error) {
+	if opt == nil {
+		return 0, merr.WrapErrParameterInvalid("CreateAllSnapshotsOption", "nil", "option cannot be nil")
+	}
+	req := opt.Request()
+	var jobID int64
+	err := c.callService(func(service milvuspb.MilvusServiceClient) error {
+		resp, err := service.CreateAllSnapshots(ctx, req, callOptions...)
+		jobID = max(resp.GetJobId(), 0)
+		if err := merr.CheckRPCCall(resp, err); err != nil {
+			return err
+		}
+		if resp.GetStatus() == nil || jobID == 0 {
+			return merr.WrapErrServiceInternal("incomplete CreateAllSnapshots response")
+		}
+		return nil
+	})
+	return jobID, err
+}
+
+// GetCreateAllSnapshotsState returns this cluster's progress. A failed job
+// is reported in the job state and can still have successful snapshots.
+func (c *Client) GetCreateAllSnapshotsState(ctx context.Context, opt GetCreateAllSnapshotsStateOption, callOptions ...grpc.CallOption) (*milvuspb.BatchSnapshotJobInfo, error) {
+	if opt == nil {
+		return nil, merr.WrapErrParameterInvalid("GetCreateAllSnapshotsStateOption", "nil", "option cannot be nil")
+	}
+	req := opt.Request()
+	if req.GetJobId() <= 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("positive batch snapshot job ID required")
+	}
+	var info *milvuspb.BatchSnapshotJobInfo
+	err := c.callService(func(service milvuspb.MilvusServiceClient) error {
+		resp, err := service.GetCreateAllSnapshotsState(ctx, req, callOptions...)
+		if err := merr.CheckRPCCall(resp, err); err != nil {
+			return err
+		}
+		if resp.GetStatus() == nil || resp.GetInfo().GetJobId() != req.GetJobId() ||
+			resp.GetInfo().GetState() == milvuspb.BatchSnapshotJobState_BatchSnapshotJobNone {
+			return merr.WrapErrServiceInternal("invalid GetCreateAllSnapshotsState response")
+		}
+		info = resp.GetInfo()
+		return nil
+	})
+	return info, err
+}
+
 // DropSnapshot drops a snapshot by name
 func (c *Client) DropSnapshot(ctx context.Context, opt DropSnapshotOption, callOptions ...grpc.CallOption) error {
 	if opt == nil {

@@ -7156,6 +7156,10 @@ type dataCoordConfig struct {
 	SnapshotRestorePinTTLSeconds           ParamItem `refreshable:"true"`
 	SnapshotCrossBucketEndpointAllowlist   ParamItem `refreshable:"true"`
 	SnapshotTaskSlotUsage                  ParamItem `refreshable:"true"`
+	SnapshotBatchCreateEnabled             ParamItem `refreshable:"true"`
+	SnapshotBatchCreateJobTimeout          ParamItem `refreshable:"true"`
+	SnapshotBatchCreateJobRetention        ParamItem `refreshable:"true"`
+	SnapshotBatchCreateConcurrency         ParamItem `refreshable:"true"`
 	SnapshotExportCopyConcurrency          ParamItem `refreshable:"true"` // Deprecated: No longer used.
 	SnapshotExportJobTimeout               ParamItem `refreshable:"true"`
 	SnapshotExportJobRetention             ParamItem `refreshable:"true"`
@@ -7296,6 +7300,16 @@ type dataCoordConfig struct {
 	JSONStatsWriteBatchSize          ParamItem `refreshable:"true"`
 
 	RequestTimeoutSeconds ParamItem `refreshable:"true"`
+}
+
+func batchSnapshotSecondsFormatter(item *ParamItem, minSeconds int64) func(string) string {
+	return func(v string) string {
+		seconds, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || seconds < minSeconds || seconds > math.MaxInt64/int64(time.Second) {
+			return item.DefaultValue
+		}
+		return v
+	}
 }
 
 func (p *dataCoordConfig) init(base *BaseTable) {
@@ -8443,12 +8457,12 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	p.SnapshotSmallSnapshotMaxTotalBytes = ParamItem{
 		Key:          "dataCoord.snapshot.smallSnapshotMaxTotalBytes",
 		Version:      "3.1.0",
-		DefaultValue: "0",
-		Doc:          "Logical byte budget for MetaKV snapshot payloads. Zero means unlimited; negative, invalid, or overflowing values are treated as zero.",
+		DefaultValue: "268435456",
+		Doc:          "Logical byte budget for MetaKV snapshot payloads (default 256 MiB). Zero means unlimited; negative, invalid, or overflowing values fall back to default.",
 		Formatter: func(value string) string {
 			parsed, err := strconv.ParseInt(value, 10, 64)
 			if err != nil || parsed < 0 {
-				return "0"
+				return "268435456"
 			}
 			return strconv.FormatInt(parsed, 10)
 		},
@@ -8553,6 +8567,51 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export: false,
 	}
 	p.SnapshotTaskSlotUsage.Init(base.mgr)
+
+	p.SnapshotBatchCreateEnabled = ParamItem{
+		Key:          "dataCoord.snapshot.batchCreateEnabled",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Enable CreateAllSnapshots after all coordinators and streaming nodes are upgraded.",
+		Export:       true,
+	}
+	p.SnapshotBatchCreateEnabled.Init(base.mgr)
+
+	p.SnapshotBatchCreateJobTimeout = ParamItem{
+		Key:          "dataCoord.snapshot.batchCreateJobTimeout",
+		Version:      "3.1.0",
+		DefaultValue: "3600",
+		Doc:          "Batch snapshot job deadline in seconds.",
+		Formatter:    batchSnapshotSecondsFormatter(&p.SnapshotBatchCreateJobTimeout, 1),
+		Export:       true,
+	}
+	p.SnapshotBatchCreateJobTimeout.Init(base.mgr)
+
+	p.SnapshotBatchCreateJobRetention = ParamItem{
+		Key:          "dataCoord.snapshot.batchCreateJobRetention",
+		Version:      "3.1.0",
+		DefaultValue: "86400",
+		Doc:          "Retention of terminal batch snapshot jobs in seconds.",
+		Formatter:    batchSnapshotSecondsFormatter(&p.SnapshotBatchCreateJobRetention, 0),
+		Export:       true,
+	}
+	p.SnapshotBatchCreateJobRetention.Init(base.mgr)
+
+	p.SnapshotBatchCreateConcurrency = ParamItem{
+		Key:          "dataCoord.snapshot.batchCreateConcurrency",
+		Version:      "3.1.0",
+		DefaultValue: "16",
+		Doc:          "Maximum number of collections processed concurrently per CreateAllSnapshots job.",
+		Formatter: func(v string) string {
+			parsed, err := strconv.Atoi(v)
+			if err != nil || parsed <= 0 {
+				return p.SnapshotBatchCreateConcurrency.DefaultValue
+			}
+			return v
+		},
+		Export: true,
+	}
+	p.SnapshotBatchCreateConcurrency.Init(base.mgr)
 
 	p.SnapshotExportCopyConcurrency = ParamItem{
 		Key:          "dataCoord.snapshot.exportCopyConcurrency",

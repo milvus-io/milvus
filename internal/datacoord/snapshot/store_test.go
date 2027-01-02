@@ -2510,3 +2510,147 @@ func TestHybridSnapshotSaveOversizeFallbackReusesInlineVerifyCache(t *testing.T)
 	require.EqualValues(t, totalSegments, reads.Load(),
 		"hybridSnapshotStore.Save must verify each eligible normalized V3 segment once across MetaKV fallback and S3 Save")
 }
+
+func TestSnapshotMeta_ReconcileFencesPendingAndAdoptsLateCAS(t *testing.T) {
+	t.Run("late Phase-2 CAS beats PENDING->DELETING fence and is adopted", func(t *testing.T) {
+		ctx := t.Context()
+		cat := newMemSnapshotCatalog()
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = cat
+		defer sm.Close()
+
+		data := newTestSmallSnapshotData(100, 99, "late_cas")
+		pending := cloneSnapshotInfo(data.SnapshotInfo)
+		pending.State = datapb.SnapshotState_SnapshotStatePending
+		pending.StorageMode = datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage
+		require.NoError(t, cat.SaveSnapshot(ctx, pending))
+		sm.recordPendingProtection(99, 0, []int64{1001}, []int64{2001})
+
+		// Write real S3 metadata so adoption can load its references.
+		s3Path, err := sm.writer.Save(ctx, data)
+		require.NoError(t, err)
+		committed := cloneSnapshotInfo(pending)
+		committed.State = datapb.SnapshotState_SnapshotStateCommitted
+		committed.S3Location = s3Path
+
+		// Simulate an in-flight Phase-2 CAS landing right after readback sees PENDING:
+		// our fencing SaveSnapshotCAS(PENDING -> DELETING) hits ErrNotMet because
+		// the competing commit already transitioned the record to COMMITTED.
+		var origCAS func(*memSnapshotCatalog, context.Context, *datapb.SnapshotInfo, *datapb.SnapshotInfo) error
+		casPatch := mockey.Mock((*memSnapshotCatalog).SaveSnapshotCAS).Origin(&origCAS).
+			To(func(c *memSnapshotCatalog, callCtx context.Context, expected, updated *datapb.SnapshotInfo) error {
+				if expected.GetId() == 99 && updated.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
+					require.NoError(t, c.SaveSnapshot(callCtx, committed))
+					return errors.Mark(merr.WrapErrIoFailedReason("late commit won"), predicates.ErrNotMet)
+				}
+				return origCAS(c, callCtx, expected, updated)
+			}).Build()
+		defer casPatch.UnPatch()
+
+		adopted, err := sm.ReconcileCommittedSnapshot(ctx, 100, 99)
+		require.NoError(t, err)
+		require.True(t, adopted, "reconcile must adopt the late-winning COMMITTED snapshot")
+		got, err := sm.GetSnapshot(ctx, 100, "late_cas")
+		require.NoError(t, err)
+		require.Equal(t, int64(99), got.GetId())
+		require.False(t, sm.HasPendingProtection(99))
+	})
+
+	t.Run("missing record is fenced with DELETING tombstone against late MetaKV commit", func(t *testing.T) {
+		ctx := t.Context()
+		cat := newMemSnapshotCatalog()
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = cat
+		defer sm.Close()
+
+		sm.recordPendingProtection(101, 0, []int64{1001}, []int64{2001})
+		adopted, err := sm.ReconcileCommittedSnapshot(ctx, 100, 101)
+		require.NoError(t, err)
+		require.False(t, adopted)
+		require.False(t, sm.HasPendingProtection(101))
+
+		// Verify a durable DELETING tombstone exists and blocks a late KeyNotExist write.
+		rec, exists, err := cat.LoadSnapshot(ctx, 100, 101)
+		require.NoError(t, err)
+		require.True(t, exists)
+		require.Equal(t, datapb.SnapshotState_SnapshotStateDeleting, rec.GetState())
+
+		late := &datapb.SnapshotInfo{
+			Id: 101, CollectionId: 100, Name: "late_metakv",
+			State:       datapb.SnapshotState_SnapshotStateCommitted,
+			StorageMode: datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV,
+		}
+		err = cat.SaveSnapshotWithPayload(ctx, late, []byte("payload"))
+		require.True(t, errors.Is(err, predicates.ErrNotMet), "late KeyNotExist commit must be fenced by DELETING tombstone: %v", err)
+	})
+
+	t.Run("adoptCommittedFromCatalog honors caller deadline instead of WithoutCancel", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		cat := newMemSnapshotCatalog()
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = cat
+		defer sm.Close()
+
+		expectedDeadline, _ := ctx.Deadline()
+		patch := mockey.Mock((*memSnapshotCatalog).LoadSnapshot).To(func(_ *memSnapshotCatalog, callCtx context.Context, _, _ int64) (*datapb.SnapshotInfo, bool, error) {
+			gotDeadline, ok := callCtx.Deadline()
+			require.True(t, ok)
+			require.False(t, gotDeadline.After(expectedDeadline), "must not extend caller deadline with WithoutCancel")
+			return nil, false, context.DeadlineExceeded
+		}).Build()
+		defer patch.UnPatch()
+
+		_, _, _, _, err := sm.getStore().adoptCommittedFromCatalog(ctx, 100, 102, &snapshotstorage.SnapshotData{}, nil, false)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
+
+func TestSnapshotBudgetPreflightPreservesPendingCharge(t *testing.T) {
+	paramtable.Init()
+	cfg := &Params.DataCoordCfg
+	restoreEnable := cfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer cfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(restoreEnable)
+	restoreMax := cfg.SnapshotSmallSnapshotMaxBytes.SwapTempValue("524288")
+	defer cfg.SnapshotSmallSnapshotMaxBytes.SwapTempValue(restoreMax)
+	restoreTotal := cfg.SnapshotSmallSnapshotMaxTotalBytes.SwapTempValue("4096")
+	defer cfg.SnapshotSmallSnapshotMaxTotalBytes.SwapTempValue(restoreTotal)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	store := newHybridSnapshotStore(newMemSnapshotCatalog(), cm, snapshotstorage.NewSnapshotReader(cm), snapshotstorage.NewSnapshotWriter(cm))
+	require.True(t, store.reserve(1, 3072))
+	require.Equal(t, int64(4096), store.payloadBudget(1))
+	require.Equal(t, int64(1024), store.payloadBudget(2))
+	require.True(t, store.reserve(2, 984))
+	require.Equal(t, int64(40), store.payloadBudget(3))
+	require.True(t, store.reserve(2, 985))
+	require.Zero(t, store.payloadBudget(3))
+	require.Equal(t, int64(1024), store.payloadBudget(2))
+	require.True(t, store.reserve(2, 1024))
+	require.Zero(t, store.payloadBudget(3))
+	require.False(t, store.reserve(3, 1))
+	cfg.SnapshotSmallSnapshotMaxTotalBytes.SwapTempValue("1024")
+	require.Equal(t, int64(3072), store.payloadBudget(1))
+	require.True(t, store.reserve(1, 2048))
+	require.False(t, store.reserve(1, 3073))
+	require.Equal(t, int64(4096), store.used)
+
+	prepare := mockey.Mock((*snapshotstorage.SnapshotWriter).PrepareSnapshotPayload).
+		Return(nil, false, merr.ErrServiceUnavailable).Build()
+	defer prepare.UnPatch()
+	ctx, counts := observeBatchWrites(t.Context())
+	info, loaded, ambiguous, err := store.Save(ctx, newTestSmallSnapshotData(100, 3, "overflow"), nil)
+	require.NoError(t, err)
+	require.True(t, loaded)
+	require.False(t, ambiguous)
+	require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage, info.GetStorageMode())
+	require.Zero(t, prepare.Times())
+	require.Equal(t, 1, counts["kvBypassed"])
+	require.Equal(t, int64(4096), store.used)
+	store.release(1)
+	store.release(2)
+	require.Equal(t, int64(1024), store.payloadBudget(3))
+	cfg.SnapshotSmallSnapshotMaxTotalBytes.SwapTempValue("0")
+	require.Equal(t, int64(524288), store.payloadBudget(3))
+	cfg.SnapshotSmallSnapshotMaxBytes.SwapTempValue("2097152")
+	require.Equal(t, int64(maxMetaKVSnapshotTxnBytes), store.payloadBudget(3))
+}
