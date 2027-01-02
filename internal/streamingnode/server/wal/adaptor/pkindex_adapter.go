@@ -168,7 +168,7 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 		}
 	}
 
-	// 3. Apply per-vchannel observe barrier (e.g. TruncateCollection).
+	// 3. Apply per-vchannel observe barrier (e.g. TruncateCollection, DropPartition).
 	//    observeBarrierWaitError passes vchannel == "" to WaitObserved so it
 	//    waits strictly for observedTT > barrierTT rather than waking on an
 	//    already-open Index.
@@ -186,7 +186,7 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 
 	// 4. Return active index target if present.
 	if idx != nil {
-		return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
+		return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType(), TTLField: idx.TTLFieldSpec()}, true, nil
 	}
 	return interceptors.PKIndexTarget{}, false, nil
 }

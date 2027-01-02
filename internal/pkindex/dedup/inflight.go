@@ -20,6 +20,8 @@ import (
 	"context"
 	"slices"
 	"sync"
+
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 )
 
 // inflightSet holds the writes of one vchannel that were decided but are not
@@ -44,10 +46,13 @@ import (
 // that comes second removes the write.
 
 // keyEntry is one write's slot in a key's FIFO queue.
-// partID is interpreted only when w.kind == KindPut, avoiding any magic sentinel.
+// partID, hasExpireAt, and expireAtUs are interpreted only when w.kind == KindPut,
+// avoiding any magic sentinel.
 type keyEntry struct {
-	w      *inflightWrite
-	partID int64
+	w           *inflightWrite
+	partID      int64
+	hasExpireAt bool
+	expireAtUs  int64
 }
 
 // keyQueue stores the FIFO write queue for one exact PK with two cursors:
@@ -104,8 +109,10 @@ type inflightWrite struct {
 // inflightState is the logical state of one PK according to its immediate
 // committed predecessor in inflightSet.
 type inflightState struct {
-	kind   WriteKind // KindPut (present at partID) or KindDelete (absent / tombstoned)
-	partID int64
+	kind        WriteKind // KindPut (present at partID) or KindDelete (absent / tombstoned)
+	partID      int64
+	hasExpireAt bool
+	expireAtUs  int64
 }
 
 // enqueue adds one write of pks to the end of the queue of each exact PK in one
@@ -117,7 +124,7 @@ type inflightState struct {
 // TODO: lock escalation, a vchannel-wide exclusion for a write above some number
 // of keys, is open, and so is the threshold (write-path.md, open items).
 // TODO: the total budget of the set and the back pressure above it are open.
-func (s *inflightSet) enqueue(kind WriteKind, pks []PK, partIDs []int64) (*inflightWrite, []*inflightWrite, error) {
+func (s *inflightSet) enqueue(kind WriteKind, pks []PK, partIDs []int64, expirations []Expiration) (*inflightWrite, []*inflightWrite, error) {
 	keys := slices.Clone(pks)
 	w := &inflightWrite{kind: kind, keys: keys, done: make(chan struct{})}
 
@@ -154,14 +161,25 @@ func (s *inflightSet) enqueue(kind WriteKind, pks []PK, partIDs []int64) (*infli
 			s.keys = make(map[PK]keyQueue)
 		}
 		var partID int64
+		var hasExpireAt bool
+		var expireAtUs int64
 		if kind == KindPut {
 			if singlePart {
 				partID = partIDs[0]
 			} else if i < len(partIDs) {
 				partID = partIDs[i]
 			}
+			if i < len(expirations) {
+				hasExpireAt = expirations[i].HasExpireAt
+				expireAtUs = expirations[i].ExpireAtUs
+			}
 		}
-		q.items = append(q.items, keyEntry{w: w, partID: partID})
+		q.items = append(q.items, keyEntry{
+			w:           w,
+			partID:      partID,
+			hasExpireAt: hasExpireAt,
+			expireAtUs:  expireAtUs,
+		})
 		s.keys[pk] = q
 	}
 	s.mu.Unlock()
@@ -190,15 +208,17 @@ func (s *inflightSet) waitAhead(ctx context.Context, w *inflightWrite, ahead []*
 }
 
 // statesAhead returns the immediate committed predecessor state for each PK of w
-// that has at least one committed write ahead of w, or nil when none has.
+// that has at least one committed write ahead of w (or nil when none has), along
+// with the conservative observed time tick read under the same mutex.
 //
 // Precondition: waitAhead has returned nil for w, so w sits at q.items[q.pending]
 // in every key's queue and q.items[q.pending-1] (when pending > head) is its
 // exact newest predecessor in O(1).
-func (s *inflightSet) statesAhead(w *inflightWrite) map[PK]inflightState {
+func (s *inflightSet) statesAhead(w *inflightWrite, ttlMode TTLMode, ttlSeconds int64) (map[PK]inflightState, uint64) {
 	var states map[PK]inflightState
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	observedTT := s.observed
 	for _, pk := range w.keys {
 		q, ok := s.keys[pk]
 		if !ok || q.pending >= len(q.items) || q.items[q.pending].w != w {
@@ -209,10 +229,20 @@ func (s *inflightSet) statesAhead(w *inflightWrite) map[PK]inflightState {
 			if states == nil {
 				states = make(map[PK]inflightState)
 			}
-			states[pk] = inflightState{kind: pred.w.kind, partID: pred.partID}
+			st := inflightState{
+				kind:        pred.w.kind,
+				partID:      pred.partID,
+				hasExpireAt: pred.hasExpireAt,
+				expireAtUs:  pred.expireAtUs,
+			}
+			if pred.w.kind == KindPut && ttlMode == TTLModeCollectionSeconds && pred.w.tt > 0 {
+				st.hasExpireAt = true
+				st.expireAtUs = codec.ExpireAtUsFromTimeTick(pred.w.tt, ttlSeconds)
+			}
+			states[pk] = st
 		}
 	}
-	return states
+	return states, observedTT
 }
 
 // commit records the time tick of w after its append returned and wakes the

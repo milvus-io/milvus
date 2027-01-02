@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"context"
 	"math/rand/v2"
+	"sort"
 	"sync"
 	"time"
 
@@ -623,6 +624,13 @@ func (m *Manager) forget(key string) {
 type Compaction struct {
 	Inputs  []int64
 	Outputs []*pkindexpb.SSTRef // one run: ascending key order, all with the same run id
+	// PlanCheckpointTimeTick is Manifest.checkpoint_time_tick when the plan was
+	// built. Used together with RetiredPartitions to retire covered drop markers
+	// on full-manifest compactions while preserving concurrent newer drops.
+	PlanCheckpointTimeTick uint64
+	// RetiredPartitions lists dropped partition IDs eligible for retirement
+	// (populated only by a full-manifest compaction plan).
+	RetiredPartitions []int64
 }
 
 // applyFlush applies a flush to cur, which is nil when the vchannel has no
@@ -681,6 +689,11 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 	} else {
 		next.Ssts = append(added, next.GetSsts()...)
 	}
+	if len(next.Ssts) == 0 {
+		next.DroppedPartitions = nil
+	} else {
+		next.DroppedPartitions = mergeDroppedPartitions(base.GetDroppedPartitions(), req.GetAddDroppedPartitions(), req.GetResetTimeTick(), base.GetCheckpointTimeTick())
+	}
 	return next, nil
 }
 
@@ -700,7 +713,7 @@ func applyCompaction(cur *pkindexpb.Manifest, c Compaction) (*pkindexpb.Manifest
 		return nil, ErrNoManifest
 	}
 	list := cur.GetSsts()
-	if isAppliedCompaction(idSet(list), c) {
+	if isAppliedCompaction(cur, c) {
 		return nil, nil
 	}
 	start := -1
@@ -733,19 +746,26 @@ func applyCompaction(cur *pkindexpb.Manifest, c Compaction) (*pkindexpb.Manifest
 	if err := checkL0Prefix(cur.GetVchannel(), merged); err != nil {
 		return nil, err
 	}
+	if len(next.Ssts) == 0 {
+		next.DroppedPartitions = nil
+	} else if len(c.RetiredPartitions) > 0 && start+len(c.Inputs) == len(list) {
+		next.DroppedPartitions = retireDroppedPartitions(next.GetDroppedPartitions(), c.RetiredPartitions, c.PlanCheckpointTimeTick)
+	}
 	return next, nil
 }
 
 // isAppliedCompaction reports whether the inputs of c are not empty, no input is
-// in present, and all outputs of c are in present.
+// in cur.Ssts, all outputs of c are in cur.Ssts, and (when c retires dropped
+// partitions) none of the covered drop markers remain in cur.DroppedPartitions.
 // With no outputs (all tombstones dropped), missing inputs cannot distinguish
 // this task's committed removal from another concurrent or active/standby task
 // replacing the same inputs. Convergence relies on the Inspector reevaluating
 // the current manifest after the task ends.
-func isAppliedCompaction(present map[int64]struct{}, c Compaction) bool {
+func isAppliedCompaction(cur *pkindexpb.Manifest, c Compaction) bool {
 	if len(c.Inputs) == 0 {
 		return false
 	}
+	present := idSet(cur.GetSsts())
 	for _, id := range c.Inputs {
 		if _, ok := present[id]; ok {
 			return false
@@ -756,7 +776,77 @@ func isAppliedCompaction(present map[int64]struct{}, c Compaction) bool {
 			return false
 		}
 	}
+	if len(c.RetiredPartitions) > 0 {
+		retired := make(map[int64]struct{}, len(c.RetiredPartitions))
+		for _, pid := range c.RetiredPartitions {
+			retired[pid] = struct{}{}
+		}
+		for _, dp := range cur.GetDroppedPartitions() {
+			if _, ok := retired[dp.GetPartitionId()]; ok && dp.GetDropTimeTick() <= c.PlanCheckpointTimeTick {
+				return false
+			}
+		}
+	}
 	return true
+}
+
+// mergeDroppedPartitions merges existing and newly flushed DropPartition markers,
+// dropping any entry with drop_time_tick <= resetTT, ignoring any newly added
+// entry with drop_time_tick <= baseCheckpointTT (already covered by base and
+// potentially retired by compaction), deduplicating by partition_id (keeping
+// max drop_time_tick), and sorting ascending by partition_id.
+func mergeDroppedPartitions(existing, added []*pkindexpb.DroppedPartition, resetTT, baseCheckpointTT uint64) []*pkindexpb.DroppedPartition {
+	merged := make(map[int64]uint64, len(existing)+len(added))
+	for _, dp := range existing {
+		if dp.GetDropTimeTick() <= resetTT {
+			continue
+		}
+		pid := dp.GetPartitionId()
+		if dp.GetDropTimeTick() > merged[pid] {
+			merged[pid] = dp.GetDropTimeTick()
+		}
+	}
+	for _, dp := range added {
+		if dp.GetDropTimeTick() <= resetTT || dp.GetDropTimeTick() <= baseCheckpointTT {
+			continue
+		}
+		pid := dp.GetPartitionId()
+		if dp.GetDropTimeTick() > merged[pid] {
+			merged[pid] = dp.GetDropTimeTick()
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	out := make([]*pkindexpb.DroppedPartition, 0, len(merged))
+	for pid, tt := range merged {
+		out = append(out, &pkindexpb.DroppedPartition{PartitionId: pid, DropTimeTick: tt})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].GetPartitionId() < out[j].GetPartitionId() })
+	return out
+}
+
+// retireDroppedPartitions removes entries whose partition_id is in retired and
+// whose drop_time_tick <= planCheckpointTT, preserving concurrent newer drops.
+func retireDroppedPartitions(existing []*pkindexpb.DroppedPartition, retired []int64, planCheckpointTT uint64) []*pkindexpb.DroppedPartition {
+	if len(existing) == 0 || len(retired) == 0 {
+		return existing
+	}
+	retiredSet := make(map[int64]struct{}, len(retired))
+	for _, pid := range retired {
+		retiredSet[pid] = struct{}{}
+	}
+	out := make([]*pkindexpb.DroppedPartition, 0, len(existing))
+	for _, dp := range existing {
+		if _, ok := retiredSet[dp.GetPartitionId()]; ok && dp.GetDropTimeTick() <= planCheckpointTT {
+			continue
+		}
+		out = append(out, dp)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // checkNewSSTs returns ErrDuplicateSST when an SST of add is in present or is

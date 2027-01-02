@@ -38,6 +38,7 @@ type IndexSpec struct {
 	IndexID        int64
 	PKDataType     schemapb.DataType
 	EnableTimeTick uint64
+	TTLConfig      TTLConfig
 }
 
 // Index is the primary key index of one vchannel on a streaming node. It owns
@@ -50,6 +51,7 @@ type Index struct {
 	indexID        int64
 	pkDataType     schemapb.DataType
 	enableTimeTick uint64
+	ttlConfig      TTLConfig
 	eng            *engine.Engine
 	decider        dedup.Decider
 	sstStore       *sstStore
@@ -69,6 +71,9 @@ type Index struct {
 	// resetTT is the time tick of the latest TruncateCollection reset applied
 	// to this Index, 0 when none.
 	resetTT atomic.Uint64
+	// dropDirtyTT is the highest DropPartition time tick observed on this
+	// Index that has not yet been committed to the manifest, 0 when none.
+	dropDirtyTT atomic.Uint64
 	// dirtyFlag is set by every successful engine write and cleared right
 	// before a handover rotates.
 	dirtyFlag atomic.Bool
@@ -151,6 +156,7 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, spec IndexSpec) (*
 		indexID:        spec.IndexID,
 		pkDataType:     spec.PKDataType,
 		enableTimeTick: spec.EnableTimeTick,
+		ttlConfig:      spec.TTLConfig,
 		eng:            eng,
 		sstStore:       newSSTStore(sstDir, sstBasePath, cfg.Store, ch.m.downloadPool, logger),
 		logger:         logger,
@@ -162,7 +168,13 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, spec IndexSpec) (*
 	}
 	// The decider only reads the engine; the observe of the WAL recovery writes
 	// it through Apply.
-	idx.decider = dedup.New(spec.VChannel, eng, dedup.Config{Ready: idx.ready})
+	idx.decider = dedup.New(spec.VChannel, eng, dedup.Config{
+		Ready:             idx.ready,
+		InitialObservedTT: ch.ObservedTimeTick(),
+		TTLMode:           spec.TTLConfig.Mode,
+		TTLSeconds:        spec.TTLConfig.TTLSeconds,
+	})
+	idx.sstStore.setDecider(idx.decider)
 	return idx, nil
 }
 
@@ -196,6 +208,40 @@ func (idx *Index) EnableTimeTick() uint64 { return idx.enableTimeTick }
 // Decider returns the write path decider of the vchannel. The WAL interceptor
 // decides every write through it.
 func (idx *Index) Decider() dedup.Decider { return idx.decider }
+
+// TTLFieldSpec returns the TIMESTAMPTZ ttl_field specification when the
+// collection uses ttl_field mode, or nil otherwise.
+func (idx *Index) TTLFieldSpec() *dedup.TTLFieldSpec {
+	if idx.ttlConfig.Mode != dedup.TTLModeField {
+		return nil
+	}
+	spec := idx.ttlConfig.FieldSpec
+	return &spec
+}
+
+// ObserveDropPartition records a DropPartition marker at tt, marks the Index
+// dirty so its next handover persists the marker, and publishes the updated
+// dropped-partition set to Decider immediately.
+func (idx *Index) ObserveDropPartition(_ context.Context, partitionID int64, tt uint64) (dirtied bool, err error) {
+	idx.sstStore.mu.Lock()
+	defer idx.sstStore.mu.Unlock()
+	if tt <= idx.LastCommittedTimeTick() || tt < idx.enableTimeTick {
+		return false, nil
+	}
+	if err := idx.closedOr(nil); err != nil {
+		return false, err
+	}
+	idx.sstStore.addDroppedLocked(partitionID, tt)
+	for {
+		cur := idx.dropDirtyTT.Load()
+		if tt <= cur || idx.dropDirtyTT.CompareAndSwap(cur, tt) {
+			break
+		}
+	}
+	dirtied = idx.markDirty()
+	idx.sstStore.syncDeciderDroppedLocked()
+	return dirtied, nil
+}
 
 // LastCommittedTimeTick returns the checkpoint of the last successful handover:
 // all pkindex changes of messages with a time tick <= the returned value are
@@ -265,14 +311,15 @@ func (idx *Index) markDirty() bool {
 	return idx.dirtyFlag.CompareAndSwap(false, true)
 }
 
-// dirty reports whether the Index has writes or a truncate reset that are not
-// committed: writes since the last rotate, frozen generations, a pending
-// handover, or an uncommitted reset.
+// dirty reports whether the Index has writes, a truncate reset, or a drop
+// partition marker that are not committed: writes since the last rotate, frozen
+// generations, a pending handover, an uncommitted reset, or an uncommitted drop.
 func (idx *Index) dirty() bool {
 	return idx.dirtyFlag.Load() ||
 		idx.pending.Load() != nil ||
 		len(idx.eng.FrozenGenerations()) > 0 ||
-		idx.resetTT.Load() > idx.LastCommittedTimeTick()
+		idx.resetTT.Load() > idx.LastCommittedTimeTick() ||
+		idx.dropDirtyTT.Load() > idx.LastCommittedTimeTick()
 }
 
 // hasPending reports whether a prepared handover waits for its commit.

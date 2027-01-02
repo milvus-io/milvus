@@ -1142,17 +1142,27 @@ func GetCollectionTTL(kvs []*commonpb.KeyValuePair) (time.Duration, error) {
 	return time.Duration(value) * time.Second, nil
 }
 
+// EffectiveCollectionTTL extracts the normalized active TTL configuration from
+// collection properties:
+//   - ttlSeconds > 0 when collection.ttl.seconds is set to a positive integer,
+//     0 otherwise (unset, <= 0, or unparseable).
+//   - ttlField != "" when ttl_field is set to a non-empty field name, "" otherwise.
+func EffectiveCollectionTTL(props []*commonpb.KeyValuePair) (ttlSeconds int64, ttlField string) {
+	if val, parseErr, exist := GetInt64Value(props, CollectionTTLConfigKey); exist && parseErr == nil && val > 0 {
+		ttlSeconds = val
+	}
+	if field, exist := GetStringValue(props, CollectionTTLFieldKey); exist && field != "" {
+		ttlField = field
+	}
+	return ttlSeconds, ttlField
+}
+
 // IsCollectionTTLEnabled reports whether collection-level TTL is enabled via
 // collection.ttl.seconds (> 0) or a non-empty ttl_field.
 // Values <= 0 (0, -1) or unset mean TTL is disabled.
 func IsCollectionTTLEnabled(props []*commonpb.KeyValuePair) bool {
-	if secs, parseErr, exist := GetInt64Value(props, CollectionTTLConfigKey); exist && parseErr == nil && secs > 0 {
-		return true
-	}
-	if ttlField, ok := GetStringValue(props, CollectionTTLFieldKey); ok && ttlField != "" {
-		return true
-	}
-	return false
+	secs, ttlField := EffectiveCollectionTTL(props)
+	return secs > 0 || ttlField != ""
 }
 
 func ConvertWKTToWKB(wktStr string) ([]byte, error) {

@@ -50,6 +50,13 @@ func IsFatal(err error) bool {
 	return errors.Is(err, ErrFenced) || errors.Is(err, ErrRejected) || errors.Is(err, pkroot.ErrCorrupted)
 }
 
+// DroppedPartition records a DropPartition message observed by a vchannel's
+// primary key index at DropTimeTick.
+type DroppedPartition struct {
+	PartitionID  int64
+	DropTimeTick uint64
+}
+
 // ManifestView is the part of a vchannel manifest that the handover uses.
 type ManifestView struct {
 	// Version goes up by one with each change of the manifest. The first
@@ -61,6 +68,8 @@ type ManifestView struct {
 	CheckpointTimeTick uint64
 	// SSTs is the complete committed SST set.
 	SSTs []sst.Info
+	// DroppedPartitions lists active DropPartition markers in this manifest.
+	DroppedPartitions []DroppedPartition
 }
 
 // FlushArgs adds SSTs to the manifest of a vchannel and moves its checkpoint
@@ -76,6 +85,9 @@ type FlushArgs struct {
 	// reset covered by this flush: the manifest replaces its previous table
 	// set with AddSSTs (which may be empty).
 	ResetTimeTick uint64
+	// AddDroppedPartitions records DropPartition markers observed at
+	// drop_time_tick <= CheckpointTimeTick.
+	AddDroppedPartitions []DroppedPartition
 }
 
 // MaxRecoveryManifests is the largest number of refs in one

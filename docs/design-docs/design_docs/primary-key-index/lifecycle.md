@@ -31,16 +31,23 @@ live rows.
 - An operation that **removes** rows leaves stale keys in the index if the
   index is not cleared or filtered. Because `Insert` rejects duplicate primary
   keys on collections with a `KV(unique=true)` index, a stale key causes a false
-  duplicate rejection on re-insert, so operations that remove rows must either
-  reset/barrier the index or be mutually excluded until native cleanup lands:
+  duplicate rejection on re-insert, so operations that remove rows handle their
+  keys natively:
   - `TruncateCollection` resets the index in place and arms a per-vchannel
     observe barrier (`OnObserveBarrier`) on append so concurrent writes wait
     until observe applies the reset before probing.
-  - Collection TTL (`collection.ttl.seconds > 0` or non-empty `ttl_field`) is
-    mutually excluded with `KV(unique=true)` under the exclusive collection
-    broadcast lock until native TTL expiration is implemented in a follow-up.
-  - `DropPartition` cleanup (persisted drop markers and compaction purge) is
-    scheduled for the follow-up cleanup phase.
+  - `DropPartition` arms a per-vchannel observe barrier on append, records a
+    `DroppedPartition` marker on observe (immediately filtering keys of that
+    partition in `Decider`), persists the marker to the manifest via handover,
+    and physically purges matching keys during bottommost compaction before
+    retiring the marker (see [DropPartition cleanup](#droppartition-cleanup)).
+  - Collection TTL (`collection.ttl.seconds > 0` or a `TIMESTAMPTZ` `ttl_field`)
+    encodes per-row expirations in `17`-byte `0x03` entries, filters expired
+    keys conservatively against the observed WAL clock in `Decider`, and
+    physically purges expired keys during compaction (see
+    [Native TTL expiration](#native-ttl-expiration)). While a live
+    `KV(unique=true)` index exists, effective TTL properties and the active
+    `ttl_field` are immutable.
 
 ## Rejected operations
 
@@ -55,8 +62,8 @@ still be enabled on some vchannels.
 | Snapshot create | `CreateSnapshot`, `services.go` | Under the collection lock of the snapshot broadcast. A restore of the snapshot would copy rows without the WAL. |
 | Snapshot restore of a snapshot that holds a primary key index | `snapshot_manager.go` | Before the restore creates the collection. The snapshot is immutable, so no lock is needed. |
 | Snapshot restore into a collection that got a primary key index after its creation | `snapshot_manager.go` | Under the lock of the restore message. The restore rolls back the new collection. |
-| Enabling TTL (`collection.ttl.seconds > 0` or non-empty `ttl_field`) on a collection with a primary key index | `ddl_callbacks_alter_collection_properties.go` (+ Proxy fast-fail in `proxy/ddl/task.go`) | Under the exclusive collection broadcast lock (`ExclusiveCollectionName`), serialized with `CreateIndex`. |
-| Creating a primary key index on a collection with TTL enabled | `pkindex_ddl.go` (+ Proxy fast-fail in `proxy/ddl/task_index.go`) | Under the exclusive collection broadcast lock (`ExclusiveCollectionName`) after `PlanCreateIndex`. |
+| Changing, enabling, disabling, or deleting effective TTL (`collection.ttl.seconds` or `ttl_field`) on a collection with a primary key index | `ddl_callbacks_alter_collection_properties.go` (+ Proxy fast-fail in `proxy/ddl/task.go`) | Under the exclusive collection broadcast lock (`ExclusiveCollectionName`), serialized with `CreateIndex`. No-op alters that keep the effective TTL unchanged remain allowed. |
+| Dropping the active `ttl_field` via `DropField` on a collection with a primary key index | `ddl_callbacks_alter_collection_schema.go` | Under the exclusive collection broadcast lock (`ExclusiveCollectionName`), serialized with `CreateIndex`. |
 
 The last row closes a race. A restore creates a new, empty collection, and
 then broadcasts the restore message. A CreateIndex can take the collection lock
@@ -234,24 +241,107 @@ observe applies `Index.Reset(T)`. This guarantees that an `Insert` immediately
 following `TruncateCollection` never observes pre-truncate keys and never
 produces a false `ErrDuplicatePrimaryKey`.
 
-## Follow-up cleanup scope
+## DropPartition cleanup
 
-- **DropPartition.** Stale keys from dropped partitions will be filtered and
-  compacted via persisted drop markers in the follow-up cleanup phase.
-- **Collection TTL expiry.** Mutually excluded with `KV(unique=true)` in this
-  phase until native TTL entry expiration and compaction purge land in the
-  follow-up cleanup phase.
+`DropPartition` removes an entire partition at WAL time tick `T` without rewriting
+every key in the primary key index on the hot path.
+
+### Append barrier and observe
+
+1. **Append barrier**: `handleDropPartition` holds the exclusive vchannel lock
+   (`MessageTypeDropPartition` is `ExclusiveRequired`). After the WAL append
+   succeeds, `shard` calls `OnObserveBarrier(vchannel, T)` so subsequent writes
+   wait outside the WAL lock (`WaitObserved`) until observe passes `T`.
+2. **Observe**: `PChannelIndexManager.DropPartition` records
+   `{PartitionId: P, DropTimeTick: T}` in the vchannel `Index` (skipped if
+   `T <= LastCommittedTimeTick` or `T < enableTimeTick`). It immediately
+   publishes the updated active dropped-partition set to `Decider.SetDroppedPartitions`,
+   so `Insert`, `Upsert`, and single-partition `Delete` treat any existing key
+   belonging to partition `P` as absent (allowing immediate re-insert of those
+   primary keys into surviving partitions).
+3. **Persistence**: Recording a drop marks `dropDirtyTT` and makes the `Index`
+   dirty in the pchannel `LastAcked` heap so WAL truncation does not advance
+   past `T` until handover commits. The next handover sends pending
+   `add_dropped_partitions` in `CommitFlushRequest` even when no new SST is
+   flushed. `CommitFlush` merges them into `Manifest.dropped_partitions`
+   (keeping the highest `drop_time_tick` per partition ID), and a
+   `TruncateCollection` reset clears `dropped_partitions`.
+4. **Recovery**: On WAL reopen, `Index` restores `Manifest.dropped_partitions`
+   from the committed manifest and replays any uncommitted `DropPartition` WAL
+   messages after the manifest checkpoint.
+5. **Compaction purge and retirement**: Regular tiered compaction (rules A/B/C)
+   passes `dropped_partition_ids` to the DataNode `dropPartitionOperator` on
+   every planned compaction to strip matching keys (rewriting to `0x00`
+   tombstones on partial compaction, or dropping outright on bottommost
+   compaction). `CommitCompaction` (`applyCompaction`) retires
+   `RetiredPartitions` whose `drop_time_tick <= PlanCheckpointTimeTick` on a
+   tail-reaching full-manifest compaction (or clears all markers when
+   `len(next.Ssts) == 0`). When the streaming node installs or refreshes a
+   manifest, `sstStore.retireCoveredLocked` removes a marker from the live
+   `Decider` set only once both watermarks hold: `dropTT <= installedCheckpoint`
+   with the partition no longer in `Manifest.dropped_partitions`, AND
+   `dropTT <= retiredTT` (no local unflushed generation still holds pre-drop keys).
+
+## Native TTL expiration
+
+Collections with `collection.ttl.seconds > 0` or a `TIMESTAMPTZ` `ttl_field`
+are supported natively without mutating the primary key index DDL flow:
+
+- **Immutable while indexed**: `resolveTTLConfig` resolves the collection's TTL
+  mode (`TTLModeNone`, `TTLModeCollectionSeconds`, or `TTLModeField`) once from
+  the vchannel's `CollectionSchema.Properties` when opening the `Index`. Proxy
+  and RootCoord reject any `AlterCollection` that changes the effective TTL and
+  any `DropField` targeting the active `ttl_field` while a live `KV(unique=true)`
+  index exists.
+- **Encoding**: Keys with a finite expiration are stored as `17`-byte `0x03`
+  entries (`[0x03][PartitionID][ExpireAtUs]`, `flagLive | flagExpireAt`, UTC
+  microseconds). Keys without
+  expiration (including `NULL` `ttl_field` values) remain `9`-byte `0x01`
+  entries (`[0x01][PartitionID]`). For `collection.ttl.seconds`, `ExpireAtUs` is
+  derived deterministically from the message's WAL `TimeTick`
+  (`codec.ExpireAtUsFromTimeTick(tt, ttlSeconds)`, rounding `physMs++` when
+  hybrid-TS logical bits are non-zero and clamping overflow to `math.MaxInt64`),
+  ensuring identical values across primary, WAL replay, and CDC secondaries.
+- **Write-path filtering**: `Delete` and `Upsert` are TTL-agnostic (preserving
+  delete effects on expired-but-uncompacted rows). On `Insert`, `Decider`
+  evaluates TTL expiration against the conservative cluster-TSO WAL clock
+  `max(observedTT, WriteAheadBuffer.LatestTimeTick())` (updated by persisted
+  and volatile TimeTick heartbeats so idle channels continue expiring entries in
+  both standalone and replica-recovery modes, without advancing
+  `inflightSet.observed` or weakening Rule A). Any entry with
+  `physical_ms(clockTT) * 1000 >= ExpireAtUs` is allowed on `Insert` and
+  upgraded to an `Upsert V2` carrying an `AllPartitions` companion delete so
+  Bounded/Eventually readers and CDC secondaries never observe duplicate rows.
+- **Compaction purge**: Whenever compaction is planned for a manifest, DataCoord's
+  compaction inspector computes `CompactionRequest.expire_before_us` strictly
+  after `makePlan` as `min(physical_ms(manifest.checkpoint_time_tick), physical_ms(nowTSO)) * 1000 - 7d`
+  (returning `0` to disable TTL purge when the timestamp is zero/non-positive or
+  `<= 7d`; never falling back to local wall clock). DataNode's `ttlPurgeOperator`
+  rewrites expired `0x03` entries whose `ExpireAtUs <= expire_before_us` to
+  `0x00` tombstones (dropped outright on bottommost compaction), while leaving
+  `9`-byte `0x01` entries (including `NULL` `ttl_field`) untouched.
+  - **7-day grace contract**: Retaining expired `0x03` entries in the primary
+    key index for 7 days past expiry guarantees that re-inserts (`Insert`
+    upgraded to `Upsert V2`), `Upsert`, and `Delete` continue emitting
+    `AllPartitions` companion deletes across non-iterator `BeginTs`/`ReadTimestamp`
+    read windows, `Bounded` staleness, cross-cluster clock skew, and CDC
+    replication lag including `SwitchOver` (assuming CDC lag remains below
+    7 days). For `ttl_field` collections, read-side TTL filtering under
+    non-`Strong` consistency relies on Proxy deriving `EntityTtlPhysicalTime`
+    from the request timestamp (`BeginTs`) rather than `GuaranteeTimestamp`.
 
 ## Not done
 
 - **GC by index ID has unit tests only.** The truncate reset is covered by the
   integration suite (`tests/integration/pkindex/write_dedup_test.go`), while
   the GC by index ID is not yet run there (see [ddl.md](ddl.md#not-done)).
-- **DropPartition and TTL.** Their stale keys stay in the index.
 - **Delete time of an index.** `FieldIndex` has no delete time, so the GC uses
   the newest object time for both tolerances.
 - **Snapshot protection of the SSTs.** A snapshot of a collection with a
   primary key index is rejected, so no snapshot holds them yet.
+- **Online TTL property changes while `KV(unique=true)` is active.** Changing
+  `collection.ttl.seconds` or `ttl_field` requires dropping and recreating the
+  primary key index.
 
 ## Test plan
 

@@ -144,10 +144,14 @@ func (s *Server) initPKIndex(cm storage.ChunkManager) {
 	store := chunkManagerStore{cm: cm}
 	rootPath := cm.RootPath()
 	mgr := manifest.New(meta, store, rootPath)
+	var allocTS pkcompaction.TimestampAllocator
+	if s.allocator != nil {
+		allocTS = s.allocator.AllocTimestamp
+	}
 	inspector := pkcompaction.New(s.ctx, func() pkcompaction.Config { return pkcompaction.ConfigFromParams(s.ctx) },
 		func(ctx context.Context, n int64) (int64, int64, error) {
 			return allocator.AllocNWithContext(ctx, s.allocator, n)
-		}, mgr, s.globalScheduler)
+		}, allocTS, mgr, s.globalScheduler)
 	mgr.SetObserver(inspector)
 	cfg := pkindexgc.Config{
 		Interval:         Params.DataCoordCfg.PKIndexGCInterval.GetAsDuration(time.Second),

@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -153,6 +154,14 @@ func validateFlush(req *pkindexpb.CommitFlushRequest) error {
 	for _, s := range req.GetAddSsts() {
 		if s.GetId() <= 0 {
 			return merr.WrapErrServiceInternalMsg("sst ID must be positive, got %d", s.GetId())
+		}
+	}
+	for _, d := range req.GetAddDroppedPartitions() {
+		if d.GetPartitionId() <= 0 || d.GetPartitionId() == common.AllPartitionsID {
+			return merr.WrapErrServiceInternalMsg("dropped partition_id must be positive, got %d", d.GetPartitionId())
+		}
+		if d.GetDropTimeTick() == 0 || d.GetDropTimeTick() > req.GetCheckpointTimeTick() {
+			return merr.WrapErrServiceInternalMsg("dropped partition %d drop_time_tick %d must be in (0, %d]", d.GetPartitionId(), d.GetDropTimeTick(), req.GetCheckpointTimeTick())
 		}
 	}
 	return nil

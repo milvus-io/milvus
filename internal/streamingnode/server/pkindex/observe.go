@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/dedup"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility/primarykey"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -168,6 +169,12 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 			return nil, nil
 		}
 		return nil, r.m.ResetIndex(ctx, msg.VChannel(), msg.TimeTick())
+	case message.MessageTypeDropPartition:
+		if funcutil.IsControlChannel(msg.VChannel()) {
+			return nil, nil
+		}
+		header := message.MustAsImmutableDropPartitionMessageV1(msg).Header()
+		return nil, r.m.DropPartition(ctx, msg.VChannel(), header.GetPartitionId(), msg.TimeTick())
 	case message.MessageTypeDropCollection:
 		if funcutil.IsControlChannel(msg.VChannel()) {
 			return nil, nil
@@ -180,7 +187,7 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 		if !ok || msg.TimeTick() <= t.idx.LastCommittedTimeTick() || msg.TimeTick() < t.idx.EnableTimeTick() {
 			return nil, nil
 		}
-		w, err := r.writeOf(ctx, t, msg)
+		w, err := r.writeOf(ctx, t, msg, msg.TimeTick())
 		if err != nil {
 			return nil, err
 		}
@@ -205,7 +212,7 @@ func (r *Recovery) observeTxn(ctx context.Context, txn message.ImmutableTxnMessa
 	txnID := int64(txn.TxnContext().TxnID)
 	w := Write{TimeTick: commitTT}
 	if err := txn.RangeOver(func(body message.ImmutableMessage) error {
-		bw, err := r.writeOf(ctx, t, body)
+		bw, err := r.writeOf(ctx, t, body, commitTT)
 		if err != nil {
 			return err
 		}
@@ -306,9 +313,9 @@ func (r *Recovery) dropIndex(vchannel string, indexID int64) func(context.Contex
 // verified and filtered against PKEntry.PartitionID by the primary's write-path
 // Decider before entering the WAL. Partition-scoped Upsert V2 delete effects
 // remain skipped because they do not go through Decider(KindDelete).
-func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.ImmutableMessage) (Write, error) {
+func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.ImmutableMessage, effectiveTT uint64) (Write, error) {
 	if message.IsInsertOrUpsertMessage(msg) {
-		return r.writeOfInsertOrUpsertV2(ctx, t, msg)
+		return r.writeOfInsertOrUpsertV2(ctx, t, msg, effectiveTT)
 	}
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
@@ -325,9 +332,39 @@ func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.Immutable
 		if partitions := insert.Header().GetPartitions(); len(partitions) > 0 {
 			partitionID = partitions[0].GetPartitionId()
 		}
-		puts := make([]Put, 0, keys.Len())
-		for _, pk := range pksOf(keys) {
-			puts = append(puts, Put{PK: pk, PartitionID: partitionID})
+		pkList := pksOf(keys)
+		var fieldExps []dedup.Expiration
+		var collExpireUs int64
+		switch t.ttl.Mode {
+		case dedup.TTLModeCollectionSeconds:
+			collExpireUs = codec.ExpireAtUsFromTimeTick(effectiveTT, t.ttl.TTLSeconds)
+		case dedup.TTLModeField:
+			var ttlCol *schemapb.FieldData
+			for _, f := range body.GetFieldsData() {
+				if f.GetFieldId() == t.ttl.FieldSpec.FieldID {
+					ttlCol = f
+					break
+				}
+			}
+			fieldExps, err = dedup.ExtractTTLFieldExpirations(ttlCol, t.ttl.FieldSpec, len(pkList))
+			if err != nil {
+				panic(fmt.Sprintf("the ttl_field of a persisted insert of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
+			}
+		}
+		puts := make([]Put, len(pkList))
+		for i, pk := range pkList {
+			put := Put{PK: pk, PartitionID: partitionID}
+			switch t.ttl.Mode {
+			case dedup.TTLModeCollectionSeconds:
+				put.HasExpireAt = true
+				put.ExpireAtUs = collExpireUs
+			case dedup.TTLModeField:
+				if i < len(fieldExps) {
+					put.HasExpireAt = fieldExps[i].HasExpireAt
+					put.ExpireAtUs = fieldExps[i].ExpireAtUs
+				}
+			}
+			puts[i] = put
 		}
 		return Write{Puts: puts}, nil
 	case message.MessageTypeDelete:
@@ -351,9 +388,9 @@ func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.Immutable
 
 // writeOfInsertOrUpsertV2 decodes only the row projection (shared through the
 // immutable body cache, without decoding ordinary scalar/vector columns), maps
-// each inserted PK to its partition, and for Upsert V2 also extracts
-// AllPartitions delete effects as tombstones.
-func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg message.ImmutableMessage) (Write, error) {
+// each inserted PK to its partition (and optional TTL expiration), and for
+// Upsert V2 also extracts AllPartitions delete effects as tombstones.
+func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg message.ImmutableMessage, effectiveTT uint64) (Write, error) {
 	header, err := message.ReadInsertOrUpsertHeader(msg)
 	if err != nil {
 		panic(fmt.Sprintf("the header of a persisted %s of vchannel %s can not be read in the primary key index observe: %v", msg.MessageType(), msg.VChannel(), err))
@@ -369,6 +406,26 @@ func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg m
 	pks, err := pksFromProtoIDs(rows.GetPrimaryKeys(), t.pkDataType)
 	if err != nil {
 		panic(fmt.Sprintf("the primary keys of a persisted %s of vchannel %s can not be read in the primary key index observe: %v", msg.MessageType(), msg.VChannel(), err))
+	}
+
+	var fieldExps []dedup.Expiration
+	var collExpireUs int64
+	switch t.ttl.Mode {
+	case dedup.TTLModeCollectionSeconds:
+		collExpireUs = codec.ExpireAtUsFromTimeTick(effectiveTT, t.ttl.TTLSeconds)
+	case dedup.TTLModeField:
+		if len(pks) > 0 {
+			ttlCol, err := readBody(ctx, msg.MessageType().String(), func(ctx context.Context) (*schemapb.FieldData, error) {
+				return message.ReadInsertOrUpsertColumn(ctx, msg, t.ttl.FieldSpec.FieldID)
+			})
+			if err != nil {
+				return Write{}, errors.Wrapf(err, "read the ttl_field column of a %s", msg.MessageType())
+			}
+			fieldExps, err = dedup.ExtractTTLFieldExpirations(ttlCol, t.ttl.FieldSpec, len(pks))
+			if err != nil {
+				panic(fmt.Sprintf("the ttl_field of a persisted %s of vchannel %s can not be read in the primary key index observe: %v", msg.MessageType(), msg.VChannel(), err))
+			}
+		}
 	}
 
 	partitions := header.GetPartitions()
@@ -389,7 +446,18 @@ func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg m
 			}
 			partID = partitions[partIdx].GetPartitionId()
 		}
-		puts[i] = Put{PK: pk, PartitionID: partID}
+		put := Put{PK: pk, PartitionID: partID}
+		switch t.ttl.Mode {
+		case dedup.TTLModeCollectionSeconds:
+			put.HasExpireAt = true
+			put.ExpireAtUs = collExpireUs
+		case dedup.TTLModeField:
+			if i < len(fieldExps) {
+				put.HasExpireAt = fieldExps[i].HasExpireAt
+				put.ExpireAtUs = fieldExps[i].ExpireAtUs
+			}
+		}
+		puts[i] = put
 	}
 
 	var deletes []dedup.PK

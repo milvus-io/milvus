@@ -54,6 +54,90 @@ func ReadInsertOrUpsertProjection(ctx context.Context, msg BasicMessage) (*Inser
 	return projection, nil
 }
 
+// ReadInsertOrUpsertColumn decodes only the single column matching fieldID from
+// an Insert V2 or Upsert V2 message without decoding any other columns (such as
+// vector columns). Returns (nil, nil) when fieldID is absent from InsertRows.Columns.
+func ReadInsertOrUpsertColumn(ctx context.Context, msg BasicMessage, fieldID int64) (*schemapb.FieldData, error) {
+	if msg == nil || !IsInsertOrUpsertMessage(msg) {
+		return nil, merr.WrapErrServiceInternalMsg("expected an Insert V2 or Upsert V2 message")
+	}
+	decoder, ok := msg.(interface {
+		decodePayload(context.Context) ([]byte, error)
+	})
+	if !ok {
+		return nil, merr.WrapErrServiceInternalMsg("row payload decoder is unavailable")
+	}
+	payload, err := decoder.decodePayload(ctx)
+	if err != nil {
+		return nil, err
+	}
+	col, err := decodeInsertOrUpsertColumn(payload, fieldID)
+	if err != nil {
+		return nil, errors.Wrap(ErrMalformedBody, err.Error())
+	}
+	return col, nil
+}
+
+func decodeInsertOrUpsertColumn(payload []byte, targetFieldID int64) (*schemapb.FieldData, error) {
+	var found *schemapb.FieldData
+	err := upsertWireFields(payload, func(number protowire.Number, kind protowire.Type, _, value []byte) error {
+		if found != nil || number != 1 {
+			return nil
+		}
+		if kind != protowire.BytesType {
+			return merr.WrapErrServiceInternalMsg("row-write rows have an invalid wire type")
+		}
+		rowsRaw, n := protowire.ConsumeBytes(value)
+		if n < 0 {
+			return protowire.ParseError(n)
+		}
+		return upsertWireFields(rowsRaw, func(rowNum protowire.Number, rowKind protowire.Type, _, rowVal []byte) error {
+			if found != nil || rowNum != 4 {
+				return nil
+			}
+			if rowKind != protowire.BytesType {
+				return merr.WrapErrServiceInternalMsg("row-write column has an invalid wire type")
+			}
+			colRaw, cn := protowire.ConsumeBytes(rowVal)
+			if cn < 0 {
+				return protowire.ParseError(cn)
+			}
+			var colFieldID int64
+			var hasFieldID bool
+			if err := upsertWireFields(colRaw, func(colNum protowire.Number, colKind protowire.Type, _, colVal []byte) error {
+				if colNum != 5 {
+					return nil
+				}
+				if colKind != protowire.VarintType {
+					return merr.WrapErrServiceInternalMsg("row-write column field_id has an invalid wire type")
+				}
+				v, vn := protowire.ConsumeVarint(colVal)
+				if vn < 0 {
+					return protowire.ParseError(vn)
+				}
+				colFieldID = int64(v)
+				hasFieldID = true
+				return nil
+			}); err != nil {
+				return err
+			}
+			if !hasFieldID || colFieldID != targetFieldID {
+				return nil
+			}
+			col := &schemapb.FieldData{}
+			if err := proto.Unmarshal(colRaw, col); err != nil {
+				return err
+			}
+			found = col
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return found, nil
+}
+
 func (m *messageImpl) readInsertOrUpsertProjection(ctx context.Context) (*InsertOrUpsertProjection, error) {
 	if m.insertOrUpsertProjectionCache == nil {
 		m.insertOrUpsertProjectionCache = newBodyCacheSlot()

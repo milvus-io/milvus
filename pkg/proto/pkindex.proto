@@ -43,6 +43,20 @@ message Manifest {
   string sst_base_path = 7;
   // The ID of the primary key index.
   int64 index_id = 8;
+  // DropPartition markers observed by this vchannel whose entries have not
+  // yet been purged from all committed SSTs by a full compaction.
+  // Deduplicated by partition_id (keeping max drop_time_tick) and sorted
+  // ascending by partition_id for deterministic marshaling.
+  repeated DroppedPartition dropped_partitions = 9;
+}
+
+// DroppedPartition records a DropPartition message observed by a vchannel's
+// primary key index. Entries belonging to partition_id remain logically
+// invisible to write-path decisions until a compaction covering all SSTs at or
+// below drop_time_tick purges them and retires this marker.
+message DroppedPartition {
+  int64 partition_id = 1;
+  uint64 drop_time_tick = 2;
 }
 
 // SSTRef describes one SST. The fields mirror the engine's sst.Info.
@@ -85,6 +99,8 @@ message CommitFlushRequest {
   // manifest instead of going in front of it. It is at most
   // checkpoint_time_tick.
   uint64 reset_time_tick = 7;
+  // DropPartition markers observed at drop_time_tick <= checkpoint_time_tick.
+  repeated DroppedPartition add_dropped_partitions = 8;
 }
 
 message CommitFlushResponse {
@@ -147,6 +163,13 @@ message CompactionRequest {
   index.StorageConfig storage_config = 11;
   // The ID of the primary key index.
   int64 index_id = 12;
+  // Sorted, deduplicated partition IDs from Manifest.dropped_partitions at
+  // plan time. Entries belonging to these partitions are converted to
+  // tombstones during compaction (and physically dropped on bottommost).
+  repeated int64 dropped_partition_ids = 13;
+  // Safe UTC microsecond watermark (min(Manifest.checkpoint_time_tick,
+  // current TSO)); 0 disables TTL purging during compaction.
+  int64 expire_before_us = 14;
 }
 
 // CompactionResult is the payload of a QueryTask of type PKIndexCompaction.

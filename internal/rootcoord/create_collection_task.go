@@ -675,12 +675,69 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 		return merr.WrapErrParameterInvalidMsg("unknown or invalid IANA Time Zone ID: %s", tz)
 	}
 
+	// Validate TTL properties for newly created collections (defense in depth for
+	// requests bypassing Proxy). Skip on snapshot/preserve_field_ids restores so
+	// historical schemas are not re-judged by current-version rules.
+	if !t.fromSnapshot && !t.preserveFieldID {
+		if err := validateCreateCollectionTTLProperties(t.Req.GetProperties(), t.body.CollectionSchema.GetFields()); err != nil {
+			return err
+		}
+	}
+
 	// Set persistent collection properties. Request-only directives such as
 	// preserve_field_ids are stripped before entering the WAL message.
 	persistedProperties := stripCreateOnlyProperties(t.Req.GetProperties())
 	t.body.CollectionSchema.Properties = updateMaxFieldIDProperty(persistedProperties, maxAssignedFieldIDFromSchema(t.body.CollectionSchema))
 	t.body.CollectionSchema.Version = 0
 	t.appendSysFields(t.body.CollectionSchema)
+	return nil
+}
+
+func validateCreateCollectionTTLProperties(props []*commonpb.KeyValuePair, fields []*schemapb.FieldSchema) error {
+	var seenTTLSecs bool
+	var hasActiveCollectionTTL bool
+	var hasTTLField bool
+	for _, pair := range props {
+		switch pair.GetKey() {
+		case common.CollectionTTLConfigKey:
+			if seenTTLSecs {
+				return merr.WrapErrParameterInvalidMsg("duplicate property key %s", common.CollectionTTLConfigKey)
+			}
+			seenTTLSecs = true
+			val, err := strconv.Atoi(pair.GetValue())
+			if err != nil {
+				return merr.WrapErrParameterInvalidMsg("collection TTL is not a valid positive integer")
+			}
+			if val < -1 || val > common.MaxTTLSeconds {
+				return merr.WrapErrParameterInvalidMsg("collection TTL is out of range, expect [-1, 3155760000], got %d", val)
+			}
+			if val > 0 {
+				hasActiveCollectionTTL = true
+			}
+		case common.CollectionTTLFieldKey:
+			if hasTTLField {
+				return merr.WrapErrParameterInvalidMsg("duplicate property key %s", common.CollectionTTLFieldKey)
+			}
+			hasTTLField = true
+			fieldName := pair.GetValue()
+			matched := false
+			for _, f := range fields {
+				if f.GetName() == fieldName {
+					if f.GetDataType() != schemapb.DataType_Timestamptz {
+						return merr.WrapErrParameterInvalidMsg("ttl field must be timestamptz, field name = %s", fieldName)
+					}
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return merr.WrapErrParameterInvalidMsg("ttl field name %s not found in schema", fieldName)
+			}
+		}
+	}
+	if hasActiveCollectionTTL && hasTTLField {
+		return merr.WrapErrParameterInvalidMsg("collection TTL and ttl field cannot be set at the same time")
+	}
 	return nil
 }
 

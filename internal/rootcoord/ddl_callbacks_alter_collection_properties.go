@@ -49,6 +49,10 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 		return err
 	}
 
+	if err := validateNoDuplicateTTLProperties(req.GetProperties()); err != nil {
+		return err
+	}
+
 	if hookutil.ContainsCipherProperties(req.GetProperties(), req.GetDeleteKeys()) {
 		return merr.WrapErrParameterInvalidMsg("can not alter cipher related properties")
 	}
@@ -155,11 +159,16 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 	ttlDurationNew, durationNewExists := newProperties[common.CollectionTTLConfigKey]
 	needTTLDurationSchemaRefresh := durationOldExists != durationNewExists || ttlDurationOld != ttlDurationNew
 	if needTTLFieldSchemaRefresh || needTTLDurationSchemaRefresh {
-		// validate ttl field name exists in schema fields when setting it
-		if okNew {
+		// Validate ttl_field exists in schema and is Timestamptz whenever it is set or changed.
+		// Checking needTTLFieldSchemaRefresh avoids blocking unrelated TTL cleanup (e.g. deleting
+		// collection.ttl.seconds) on a legacy collection with a pre-existing broken ttl_field.
+		if needTTLFieldSchemaRefresh && okNew {
 			found := false
 			for _, f := range coll.Fields {
 				if f.Name == ttlNew {
+					if f.DataType != schemapb.DataType_Timestamptz {
+						return merr.WrapErrParameterInvalidMsg("ttl field must be timestamptz, field name = %s", ttlNew)
+					}
 					found = true
 					break
 				}
@@ -169,9 +178,20 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 			}
 		}
 
-		// Mutually exclude enabling TTL with a live KV(unique=true) primary key index
+		// Reject enabling both collection.ttl.seconds (> 0) and ttl_field simultaneously
+		// under the ExclusiveCollectionName broadcast lock. EffectiveCollectionTTL treats
+		// 0 / -1 / unset as disabled so disabling one while setting the other is allowed.
+		// Compare old/new on the same map basis so they never diverge from Equal().
+		oldTTLSecs, oldTTLField := common.EffectiveCollectionTTL(common.NewKeyValuePairs(oldProperties))
+		newTTLSecs, newTTLField := common.EffectiveCollectionTTL(newPropsKeyValuePairs)
+		if newTTLSecs > 0 && newTTLField != "" {
+			return merr.WrapErrParameterInvalidMsg("collection TTL and ttl field cannot be set at the same time")
+		}
+
+		// Reject any effective TTL mutation (enable, modify, disable, switch,
+		// or delete) while a live KV(unique=true) primary key index exists
 		// under the ExclusiveCollectionName broadcast lock.
-		if common.IsCollectionTTLEnabled(newPropsKeyValuePairs) {
+		if oldTTLSecs != newTTLSecs || oldTTLField != newTTLField {
 			if c.mixCoord == nil {
 				return merr.WrapErrServiceNotReadyMsg("mixcoord client is not ready")
 			}
@@ -181,13 +201,13 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 			})
 			if err := merr.CheckRPCCall(resp.GetStatus(), err); err != nil {
 				if !errors.Is(err, merr.ErrIndexNotFound) {
-					return merr.Wrap(err, "failed to describe indexes when enabling TTL")
+					return merr.Wrap(err, "failed to describe indexes when modifying TTL")
 				}
 			} else {
 				for _, info := range resp.GetIndexInfos() {
 					if common.IsUniqueKVIndexParams(info.GetIndexParams()) {
 						return merr.WrapErrParameterInvalidMsg(
-							"cannot enable TTL on collection %s with a %s(unique=true) primary key index",
+							"cannot modify TTL settings on collection %s while a %s(unique=true) primary key index exists; drop the index first",
 							coll.Name, common.KVIndexType,
 						)
 					}
@@ -232,6 +252,25 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 		MustBuildBroadcast()
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		return err
+	}
+	return nil
+}
+
+func validateNoDuplicateTTLProperties(properties []*commonpb.KeyValuePair) error {
+	var seenTTLSecs, seenTTLField bool
+	for _, property := range properties {
+		switch property.GetKey() {
+		case common.CollectionTTLConfigKey:
+			if seenTTLSecs {
+				return merr.WrapErrParameterInvalidMsg("duplicate property key %s", common.CollectionTTLConfigKey)
+			}
+			seenTTLSecs = true
+		case common.CollectionTTLFieldKey:
+			if seenTTLField {
+				return merr.WrapErrParameterInvalidMsg("duplicate property key %s", common.CollectionTTLFieldKey)
+			}
+			seenTTLField = true
+		}
 	}
 	return nil
 }

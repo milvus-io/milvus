@@ -74,19 +74,34 @@ func InflightLenForTest(d Decider) int {
 // in the engine.
 func PresentForTest(ctx context.Context, d Decider, pk PK) (bool, error) {
 	a := d.(*decider)
+	dropped := a.dropped.Load()
 	a.inflight.mu.Lock()
+	observedTT := a.inflight.observed
 	q, ok := a.inflight.keys[pk]
 	var hasCommitted bool
-	var kind WriteKind
+	var st inflightState
 	if ok && q.pending > q.head {
 		hasCommitted = true
-		kind = q.items[q.pending-1].w.kind
+		pred := q.items[q.pending-1]
+		st = inflightState{
+			kind:        pred.w.kind,
+			partID:      pred.partID,
+			hasExpireAt: pred.hasExpireAt,
+			expireAtUs:  pred.expireAtUs,
+		}
+		if pred.w.kind == KindPut && a.ttlMode == TTLModeCollectionSeconds && pred.w.tt > 0 {
+			st.hasExpireAt = true
+			st.expireAtUs = codec.ExpireAtUsFromTimeTick(pred.w.tt, a.ttlSeconds)
+		}
 	}
 	a.inflight.mu.Unlock()
+	safeNowUs, hasClock := safeNowUsFromObservedTT(observedTT)
 	if hasCommitted {
-		return kind == KindPut, nil
+		return st.kind == KindPut &&
+			!isDroppedPartition(dropped, st.partID) &&
+			!isExpiredAt(st.hasExpireAt, st.expireAtUs, safeNowUs, hasClock), nil
 	}
-	present, err := a.probePresent(ctx, []PK{pk})
+	present, _, err := a.probePut(ctx, []PK{pk}, dropped, a.ttlMode != TTLModeNone, safeNowUs, hasClock)
 	if err != nil {
 		return false, err
 	}

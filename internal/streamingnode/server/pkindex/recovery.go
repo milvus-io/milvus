@@ -69,6 +69,7 @@ type target struct {
 	idx        *Index
 	pkFieldID  int64
 	pkDataType schemapb.DataType
+	ttl        TTLConfig
 }
 
 // Recovery is the primary key index module of the WAL recovery of one
@@ -173,17 +174,22 @@ func (r *Recovery) openIndex(ctx context.Context, vchannel string, collectionID 
 	if dt != schemapb.DataType_Int64 && dt != schemapb.DataType_VarChar {
 		return merr.WrapErrServiceInternalMsg("primary key of collection %d has the unsupported data type %s", collectionID, dt)
 	}
+	ttlCfg, err := resolveTTLConfig(schema)
+	if err != nil {
+		return errors.Wrapf(err, "resolve TTL config for collection %d vchannel %s", collectionID, vchannel)
+	}
 	idx, _, err := r.m.OpenIndex(ctx, IndexSpec{
 		VChannel:       vchannel,
 		CollectionID:   collectionID,
 		IndexID:        pk.GetIndexId(),
 		PKDataType:     dt,
 		EnableTimeTick: pk.GetCheckpointTimeTick(),
+		TTLConfig:      ttlCfg,
 	})
 	if err != nil {
 		return errors.Wrapf(err, "open the primary key index %d of vchannel %s", pk.GetIndexId(), vchannel)
 	}
-	r.targets[vchannel] = &target{idx: idx, pkFieldID: pkField.GetFieldID(), pkDataType: dt}
+	r.targets[vchannel] = &target{idx: idx, pkFieldID: pkField.GetFieldID(), pkDataType: dt, ttl: ttlCfg}
 	return nil
 }
 

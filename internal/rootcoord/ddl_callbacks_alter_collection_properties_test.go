@@ -785,10 +785,10 @@ func assertExternalSpec(t *testing.T, ctx context.Context, core *Core, dbName st
 	require.Equal(t, expectedSpec, coll.ExternalSpec)
 }
 
-func TestDDLCallbacksAlterCollectionProperties_TTLMutualExclusionWithPKIndex(t *testing.T) {
+func TestDDLCallbacksAlterCollectionProperties_TTLImmutabilityWithPKIndex(t *testing.T) {
 	ctx := context.Background()
 
-	setupCollection := func(t *testing.T, core *Core) (string, string) {
+	setupCollection := func(t *testing.T, core *Core, initProps ...*commonpb.KeyValuePair) (string, string) {
 		t.Helper()
 		dbName := "testDB" + funcutil.RandomString(8)
 		collName := "testColPKTTL" + funcutil.RandomString(8)
@@ -799,6 +799,7 @@ func TestDDLCallbacksAlterCollectionProperties_TTLMutualExclusionWithPKIndex(t *
 			Fields: []*schemapb.FieldSchema{
 				{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 				{Name: "ttl", DataType: schemapb.DataType_Timestamptz, Nullable: true},
+				{Name: "ttl2", DataType: schemapb.DataType_Timestamptz, Nullable: true},
 			},
 		}
 		schemaBytes, err := proto.Marshal(schema)
@@ -807,31 +808,35 @@ func TestDDLCallbacksAlterCollectionProperties_TTLMutualExclusionWithPKIndex(t *
 			DbName:           dbName,
 			CollectionName:   collName,
 			Schema:           schemaBytes,
+			Properties:       initProps,
 			ConsistencyLevel: commonpb.ConsistencyLevel_Bounded,
 		})
 		require.NoError(t, merr.CheckRPCCall(resp, err))
 		return dbName, collName
 	}
 
-	t.Run("live KV(unique=true) blocks ttl > 0 and ttl_field but allows ttl=0/-1 and delete", func(t *testing.T) {
+	mockUniqueKV := func(t *testing.T, state commonpb.IndexState) *imocks.MixCoord {
+		mixc := imocks.NewMixCoord(t)
+		mixc.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+			Status: merr.Success(),
+			IndexInfos: []*indexpb.IndexInfo{{
+				IndexName: "pk_idx",
+				State:     state,
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: common.KVIndexType},
+					{Key: common.IndexUniqueKey, Value: "true"},
+				},
+			}},
+		}, nil).Maybe()
+		return mixc
+	}
+
+	t.Run("non-TTL collection with KV(unique=true): enable rejected; no-op 0/-1 allowed", func(t *testing.T) {
 		for _, state := range []commonpb.IndexState{commonpb.IndexState_Finished, commonpb.IndexState_Failed} {
 			t.Run(state.String(), func(t *testing.T) {
 				core := initStreamingSystemAndCore(t)
 				dbName, collName := setupCollection(t, core)
-
-				mixc := imocks.NewMixCoord(t)
-				mixc.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
-					Status: merr.Success(),
-					IndexInfos: []*indexpb.IndexInfo{{
-						IndexName: "pk_idx",
-						State:     state,
-						IndexParams: []*commonpb.KeyValuePair{
-							{Key: common.IndexTypeKey, Value: common.KVIndexType},
-							{Key: common.IndexUniqueKey, Value: "true"},
-						},
-					}},
-				}, nil).Maybe()
-				core.mixCoord = mixc
+				core.mixCoord = mockUniqueKV(t, state)
 
 				resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 					DbName:         dbName,
@@ -847,7 +852,7 @@ func TestDDLCallbacksAlterCollectionProperties_TTLMutualExclusionWithPKIndex(t *
 				})
 				require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 
-				// Disabling TTL (0, -1) is allowed even when KV(unique=true) exists.
+				// No-op 0/-1 on already-non-TTL collection has no effective TTL change -> allowed.
 				for _, disabled := range []string{"0", "-1"} {
 					resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 						DbName:         dbName,
@@ -860,7 +865,64 @@ func TestDDLCallbacksAlterCollectionProperties_TTLMutualExclusionWithPKIndex(t *
 		}
 	})
 
-	t.Run("non-unique KV or INVERTED index does not block enabling TTL", func(t *testing.T) {
+	t.Run("active collection.ttl.seconds with KV(unique=true): modify/disable/delete rejected; idempotent and unrelated allowed", func(t *testing.T) {
+		core := initStreamingSystemAndCore(t)
+		dbName, collName := setupCollection(t, core, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "60"})
+		core.mixCoord = mockUniqueKV(t, commonpb.IndexState_Finished)
+
+		for _, val := range []string{"120", "0", "-1"} {
+			resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+				DbName:         dbName,
+				CollectionName: collName,
+				Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: val}},
+			})
+			require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+		}
+
+		resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			DeleteKeys:     []string{common.CollectionTTLConfigKey},
+		})
+		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+
+		// Idempotent same value and unrelated property allowed.
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}},
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionDescription, Value: "updated"}},
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+	})
+
+	t.Run("active ttl_field with KV(unique=true): switch/delete rejected", func(t *testing.T) {
+		core := initStreamingSystemAndCore(t)
+		dbName, collName := setupCollection(t, core, &commonpb.KeyValuePair{Key: common.CollectionTTLFieldKey, Value: "ttl"})
+		core.mixCoord = mockUniqueKV(t, commonpb.IndexState_Finished)
+
+		resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "ttl2"}},
+		})
+		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			DeleteKeys:     []string{common.CollectionTTLFieldKey},
+		})
+		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+	})
+
+	t.Run("non-unique KV or INVERTED index does not block TTL changes", func(t *testing.T) {
 		core := initStreamingSystemAndCore(t)
 		dbName, collName := setupCollection(t, core)
 
@@ -891,6 +953,257 @@ func TestDDLCallbacksAlterCollectionProperties_TTLMutualExclusionWithPKIndex(t *
 			Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}},
 		})
 		require.NoError(t, merr.CheckRPCCall(resp, err))
+	})
+}
+
+func TestDDLCallbacksAlterCollectionProperties_TTLValidation(t *testing.T) {
+	ctx := context.Background()
+
+	setupCollection := func(t *testing.T, core *Core, initProps ...*commonpb.KeyValuePair) (string, string) {
+		t.Helper()
+		dbName := "testDB" + funcutil.RandomString(8)
+		collName := "testColTTLVal" + funcutil.RandomString(8)
+		resp, err := core.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		schema := &schemapb.CollectionSchema{
+			Name: collName,
+			Fields: []*schemapb.FieldSchema{
+				{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{Name: "ttl", DataType: schemapb.DataType_Timestamptz, Nullable: true},
+			},
+		}
+		schemaBytes, err := proto.Marshal(schema)
+		require.NoError(t, err)
+		resp, err = core.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
+			DbName:           dbName,
+			CollectionName:   collName,
+			Schema:           schemaBytes,
+			Properties:       initProps,
+			ConsistencyLevel: commonpb.ConsistencyLevel_Bounded,
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		return dbName, collName
+	}
+
+	t.Run("non-timestamptz, empty, and nonexistent ttl_field rejected", func(t *testing.T) {
+		core := initStreamingSystemAndCore(t)
+		dbName, collName := setupCollection(t, core)
+
+		for _, badField := range []string{"pk", "", "nonexistent"} {
+			resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+				DbName:         dbName,
+				CollectionName: collName,
+				Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: badField}},
+			})
+			require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid, "badField=%q", badField)
+		}
+	})
+
+	t.Run("dual-TTL mutual exclusion enforced; 0 and -1 do not falsely reject", func(t *testing.T) {
+		core := initStreamingSystemAndCore(t)
+		dbName, collName := setupCollection(t, core)
+
+		// Setting both in a single request is rejected.
+		resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionTTLConfigKey, Value: "60"},
+				{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+			},
+		})
+		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+
+		// Setting collection.ttl.seconds=60 then adding ttl_field is rejected.
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}},
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "ttl"}},
+		})
+		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+
+		// Disabling collection.ttl.seconds (0 or -1) alongside setting ttl_field succeeds.
+		for _, disabled := range []string{"0", "-1"} {
+			resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+				DbName:         dbName,
+				CollectionName: collName,
+				Properties: []*commonpb.KeyValuePair{
+					{Key: common.CollectionTTLConfigKey, Value: disabled},
+					{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+				},
+			})
+			require.NoError(t, merr.CheckRPCCall(resp, err), "disabled=%s", disabled)
+		}
+
+		// With ttl_field active, setting collection.ttl.seconds > 0 is rejected.
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}},
+		})
+		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+	})
+
+	appendLegacyProperty := func(t *testing.T, core *Core, dbName, collName string, kv *commonpb.KeyValuePair) {
+		t.Helper()
+		mt := core.meta.(*MetaTable)
+		coll, err := mt.GetCollectionByName(ctx, dbName, collName, typeutil.MaxTimestamp, false)
+		require.NoError(t, err)
+		mt.ddLock.Lock()
+		stored := mt.collID2Meta[coll.CollectionID]
+		stored.Properties = append(stored.Properties, kv)
+		mt.ddLock.Unlock()
+	}
+
+	t.Run("legacy broken ttl_field does not block unrelated alters or cleanup deletes", func(t *testing.T) {
+		core := initStreamingSystemAndCore(t)
+		dbName, collName := setupCollection(t, core, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "60"})
+
+		// Simulate a legacy collection that already persisted a non-Timestamptz ttl_field.
+		appendLegacyProperty(t, core, dbName, collName, &commonpb.KeyValuePair{Key: common.CollectionTTLFieldKey, Value: "pk"})
+
+		// Unrelated property alter must succeed.
+		resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+
+		// Deleting collection.ttl.seconds to resolve legacy dual-TTL must not be blocked by untouched broken ttl_field.
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			DeleteKeys:     []string{common.CollectionTTLConfigKey},
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+
+		// Deleting the broken ttl_field itself must succeed.
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			DeleteKeys:     []string{common.CollectionTTLFieldKey},
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+	})
+
+	t.Run("CreateCollection validates ttl_field, ttl.seconds, and dual-TTL", func(t *testing.T) {
+		core := initStreamingSystemAndCore(t)
+		dbName := "testDB" + funcutil.RandomString(8)
+		resp, err := core.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+
+		tryCreate := func(props []*commonpb.KeyValuePair) error {
+			collName := "testCreateTTL" + funcutil.RandomString(8)
+			schema := &schemapb.CollectionSchema{
+				Name: collName,
+				Fields: []*schemapb.FieldSchema{
+					{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{Name: "ttl", DataType: schemapb.DataType_Timestamptz, Nullable: true},
+				},
+			}
+			schemaBytes, err := proto.Marshal(schema)
+			require.NoError(t, err)
+			r, err := core.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
+				DbName:           dbName,
+				CollectionName:   collName,
+				Schema:           schemaBytes,
+				Properties:       props,
+				ConsistencyLevel: commonpb.ConsistencyLevel_Bounded,
+			})
+			return merr.CheckRPCCall(r, err)
+		}
+
+		// Invalid ttl_field (non-Timestamptz, empty, missing, duplicate keys).
+		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "pk"}}), merr.ErrParameterInvalid)
+		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: ""}}), merr.ErrParameterInvalid)
+		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "missing"}}), merr.ErrParameterInvalid)
+		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+			{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+		}), merr.ErrParameterInvalid)
+		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+			{Key: common.CollectionTTLFieldKey, Value: "pk"},
+		}), merr.ErrParameterInvalid)
+
+		// Invalid or duplicate collection.ttl.seconds.
+		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "abc"}}), merr.ErrParameterInvalid)
+		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "-2"}}), merr.ErrParameterInvalid)
+		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "60"},
+			{Key: common.CollectionTTLConfigKey, Value: "120"},
+		}), merr.ErrParameterInvalid)
+
+		// Dual-TTL rejected.
+		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "60"},
+			{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+		}), merr.ErrParameterInvalid)
+
+		// Disabled collection.ttl.seconds (0 / -1) with valid ttl_field allowed.
+		require.NoError(t, tryCreate([]*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "0"},
+			{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+		}))
+		require.NoError(t, tryCreate([]*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "-1"},
+			{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+		}))
+	})
+
+	t.Run("AlterCollection rejects duplicate TTL property keys", func(t *testing.T) {
+		core := initStreamingSystemAndCore(t)
+		dbName, collName := setupCollection(t, core)
+
+		resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionTTLConfigKey, Value: "60"},
+				{Key: common.CollectionTTLConfigKey, Value: "120"},
+			},
+		})
+		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+				{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+			},
+		})
+		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+	})
+
+	t.Run("unrelated alters skip TTL check and never call DescribeIndex", func(t *testing.T) {
+		core := initStreamingSystemAndCore(t)
+		dbName, collName := setupCollection(t, core, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "60"})
+		// Zero DescribeIndex expectations: any unexpected call fails the test.
+		core.mixCoord = imocks.NewMixCoord(t)
+
+		resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionDescription, Value: "updated"}},
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		assertSchemaVersion(t, ctx, core, dbName, collName, 0)
 	})
 }
 

@@ -96,6 +96,10 @@ type pendingHandover struct {
 	// epoch is the reset epoch of the Index at the prepare. A Reset after it
 	// makes the commit drop its result.
 	epoch uint64
+	// drops is the sorted snapshot of local DropPartition markers with
+	// drop_time_tick <= covered captured before RotateGeneration. Preserved
+	// across StageFrozen retries, staged publication, and reallocateSSTIDs.
+	drops []DroppedPartition
 }
 
 // Handover runs one handover step under the lifetime of the Index: it prepares
@@ -166,6 +170,9 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 			idx.pending.CompareAndSwap(p, nil)
 			idx.sstStore.removeLinks(ctx, p.local)
 			return false, nil
+		}
+		if dropErr == nil {
+			idx.sstStore.advanceRetiredTT(p.covered)
 		}
 		idx.lastCommitted.Store(p.covered)
 		idx.pending.CompareAndSwap(p, nil)
@@ -283,6 +290,7 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 		}
 		start = time.Now()
 		defer func() { observeHandoverDuration(stagePrepare, start) }()
+		drops := idx.sstStore.snapshotDropsUpTo(covered)
 		if _, err := idx.eng.RotateGeneration(ctx); err != nil {
 			return nil, wrapStageErr(stagePrepare, err)
 		}
@@ -294,6 +302,7 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 			gens:    idx.eng.FrozenGenerations(),
 			covered: covered,
 			epoch:   epoch,
+			drops:   drops,
 		}
 		idx.pending.Store(p)
 	} else {
@@ -344,17 +353,19 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 		local:   local,
 		covered: p.covered,
 		epoch:   epoch,
+		drops:   p.drops,
 	}
-	// A reset that is not committed needs a request even without tables, so
-	// that the manifest forgets the tables before it.
-	if len(refs) > 0 || reset {
+	// A reset or pending DropPartition markers that are not committed need a
+	// request even without tables, so the manifest updates promptly.
+	if len(refs) > 0 || reset || len(p.drops) > 0 {
 		next.request = &FlushArgs{
-			CollectionID:       idx.collectionID,
-			IndexID:            idx.indexID,
-			VChannel:           idx.vchannel,
-			PChannelTerm:       idx.ch.info.Term,
-			AddSSTs:            refs,
-			CheckpointTimeTick: p.covered,
+			CollectionID:         idx.collectionID,
+			IndexID:              idx.indexID,
+			VChannel:             idx.vchannel,
+			PChannelTerm:         idx.ch.info.Term,
+			AddSSTs:              refs,
+			CheckpointTimeTick:   p.covered,
+			AddDroppedPartitions: p.drops,
 		}
 		if reset {
 			next.request.ResetTimeTick = resetTT
@@ -447,6 +458,7 @@ func (idx *Index) reallocateSSTIDs(ctx context.Context, p *pendingHandover) (*pe
 		request: &request,
 		covered: p.covered,
 		epoch:   p.epoch,
+		drops:   p.drops,
 	}
 	ok = true
 	idx.logger.Info(ctx, "primary key index handover reallocated SST IDs after ErrSSTReclaimed",
@@ -496,6 +508,7 @@ func (idx *Index) commit(ctx context.Context, p *pendingHandover) error {
 		checkEpoch:           true,
 		epoch:                p.epoch,
 		keepDownloadsOnError: true,
+		retireCoveredTT:      p.covered,
 	}, p.gens...)
 	observeHandoverDuration(stageInstall, installStart)
 	if err != nil {

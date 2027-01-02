@@ -37,6 +37,9 @@ const (
 	manifestLookupTimeout = 10 * time.Second
 )
 
+// TimestampAllocator allocates a current TSO timestamp and honors ctx cancellation.
+type TimestampAllocator func(ctx context.Context) (uint64, error)
+
 // Inspector plans compactions. It keeps a summary of every manifest it was
 // told of, scores the ones that changed on every inspection, and puts the
 // best plans into the scheduler, at most Config.MaxConcurrent in flight and
@@ -50,6 +53,7 @@ type Inspector struct {
 	wg         sync.WaitGroup
 	loadConfig func() Config
 	alloc      IDAllocator
+	allocTS    TimestampAllocator
 	committer  Committer
 	sched      task.GlobalScheduler
 
@@ -61,10 +65,10 @@ type Inspector struct {
 }
 
 // New returns an inspector that is not running. Call Start.
-func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, committer Committer, sched task.GlobalScheduler) *Inspector {
+func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, allocTS TimestampAllocator, committer Committer, sched task.GlobalScheduler) *Inspector {
 	loopCtx, cancel := context.WithCancel(ctx)
 	return &Inspector{
-		ctx: loopCtx, taskCtx: ctx, cancel: cancel, loadConfig: loadConfig, alloc: alloc, committer: committer, sched: sched,
+		ctx: loopCtx, taskCtx: ctx, cancel: cancel, loadConfig: loadConfig, alloc: alloc, allocTS: allocTS, committer: committer, sched: sched,
 		summaries: map[manifest.Target]*summary{},
 		dirty:     map[manifest.Target]struct{}{},
 		cooldown:  map[manifest.Target]time.Time{},
@@ -279,6 +283,14 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 	if err != nil {
 		mlog.Warn(i.ctx, "pkindex compaction cannot allocate ids", mlog.FieldCollectionID(target.CollectionID), mlog.FieldVChannel(target.VChannel), mlog.Err(err))
 		return false
+	}
+	if i.allocTS != nil {
+		nowTSO, err := i.allocTS(i.ctx)
+		if err != nil {
+			mlog.Warn(i.ctx, "pkindex compaction cannot allocate timestamp", mlog.FieldCollectionID(target.CollectionID), mlog.FieldVChannel(target.VChannel), mlog.Err(err))
+			return false
+		}
+		p.expireBeforeUs = safeExpireBeforeUs(m.GetCheckpointTimeTick(), nowTSO, defaultTTLPurgeGrace)
 	}
 	if i.ctx.Err() != nil {
 		return false

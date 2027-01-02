@@ -541,10 +541,6 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		cit.newIndexParams = append(cit.newIndexParams, &commonpb.KeyValuePair{Key: k, Value: v})
 	}
 
-	if common.IsUniqueKVIndexParams(cit.newIndexParams) && common.IsCollectionTTLEnabled(cit.collectionProperties) {
-		return merr.WrapErrParameterInvalidMsg("%s index is not supported on a collection with TTL enabled", common.KVIndexType)
-	}
-
 	for k, v := range typeParamsMap {
 		if _, ok := indexParamsMap[k]; ok {
 			continue

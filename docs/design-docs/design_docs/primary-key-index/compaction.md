@@ -390,6 +390,9 @@ message CompactionRequest {
   int64 target_file_size = 9;
   bool drop_tombstones = 10;
   index.StorageConfig storage_config = 11; // owning cluster storage
+  int64 index_id = 12;
+  repeated int64 dropped_partition_ids = 13; // sorted, deduplicated active DropPartition IDs
+  int64 expire_before_us = 14;               // safe UTC microsecond watermark; 0 disables TTL purge
 }
 
 message CompactionResult {
@@ -406,14 +409,33 @@ message CompactionResult {
    with `sst.ExpectSize(ref.size)`. A size that differs, or a bad footer or
    block, is `pkindex.ErrCorrupted`. A missing object is also
    `ErrCorrupted`.
-2. **Merge.** `Merge` in `merge.go` runs a k-way merge on a min-heap ordered
-   by key, then by input position. For one key, the entry of the newest input
-   wins (last writer wins). An **operator** is a function that can change or
-   drop the winning entry (`Operator` in `merge.go`). The winner goes through
-   the operators in order. This work has no operators yet. If the value is a
-   tombstone and the task drops tombstones, the merge does not write the
-   entry. The merge holds one iterator per
-   input and one copied key in memory.
+2. **Merge and purge operators.** `Merge` in `merge.go` runs a k-way merge on a
+   min-heap ordered by key, then by input position. For one key, the entry of
+   the newest input wins (last writer wins). The winning entry then passes
+   through any active `Operator`s in order:
+   - `dropPartitionOperator` (when `dropped_partition_ids` is non-empty): decodes
+     each non-tombstone `PKEntry` and rewrites entries whose `PartitionID` is in
+     `dropped_partition_ids` to a `0x00` tombstone.
+   - `ttlPurgeOperator` (when `expire_before_us > 0`): decodes each
+     non-tombstone `PKEntry` and rewrites entries with `IsExpired(expire_before_us)`
+     (17-byte `0x03` entries whose `ExpireAtUs <= expire_before_us`) to a `0x00`
+     tombstone. Non-TTL 9-byte `0x01` entries (including `ttl_field IS NULL`)
+     pass through untouched.
+   On non-bottommost compaction (`drop_tombstones = false`), `emit` preserves
+   the `0x00` tombstone so older live versions in deeper SSTs cannot be
+   resurrected. On bottommost compaction (`drop_tombstones = true`), `emit`
+   physically drops both original and operator-emitted tombstones.
+   In DataCoord `Inspector.launch`, `expire_before_us` is computed strictly
+   after `makePlan` succeeds as `min(checkpoint_time_tick physical us, TSO physical us) - 7d`
+   (clamped to `0` when the timestamp is zero/non-positive or `<= 7d`, disabling
+   TTL purge safely) via `TimestampAllocator` (never falling back to local wall
+   clock on TSO errors). The hardcoded 7-day grace window keeps expired entries
+   present in the primary key index across non-iterator `BeginTs`/`ReadTimestamp`
+   read windows, `Bounded` staleness, cross-cluster clock skew, and CDC
+   replication lag (including `SwitchOver`, assuming CDC lag stays below 7 days).
+   `dropped_partition_ids` is populated on all plans; `RetiredPartitions` is set
+   only on full-manifest plans covering `[0, len(groups)-1]`.
+   The merge holds one iterator per input and one copied key in memory.
 3. **Split.** `splitOutput` in `output.go` writes the entries to `out/`. It
    takes the IDs from the reserved range in order. It closes a table when the
    estimated on-disk size of the writer reaches `target_file_size`. The
@@ -568,8 +590,10 @@ A failed task never deletes its outputs. The GC is the only delete path.
   maximum of 60 seconds.
 - **Streaming node refresh.** No code makes the streaming node poll for a
   compacted manifest and install it. This is follow-up work.
-- **Reroute and purge operators.** The merge has an operator interface, but no
-  operator exists.
+- **Purge operators.** `dropPartitionOperator` and `ttlPurgeOperator` purge
+  dropped-partition and TTL-expired entries during compaction (emitting `0x00`
+  tombstones on non-bottommost runs and physically dropping them on bottommost
+  runs). Reroute operators remain follow-up work.
 - **Manual trigger.** No RPC starts a compaction.
 - **Tombstone-ratio trigger.** `SSTRef` has no tombstone count, so no rule
   uses one.

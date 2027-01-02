@@ -463,6 +463,43 @@ func TestGetCollectionTTL(t *testing.T) {
 	})
 }
 
+func TestEffectiveCollectionTTL(t *testing.T) {
+	secs, field := EffectiveCollectionTTL(nil)
+	assert.Equal(t, int64(0), secs)
+	assert.Equal(t, "", field)
+
+	secs, field = EffectiveCollectionTTL([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLConfigKey, Value: "0"},
+		{Key: CollectionTTLFieldKey, Value: ""},
+	})
+	assert.Equal(t, int64(0), secs)
+	assert.Equal(t, "", field)
+
+	secs, field = EffectiveCollectionTTL([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLConfigKey, Value: "-1"},
+	})
+	assert.Equal(t, int64(0), secs)
+	assert.Equal(t, "", field)
+
+	secs, field = EffectiveCollectionTTL([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLConfigKey, Value: "invalid"},
+	})
+	assert.Equal(t, int64(0), secs)
+	assert.Equal(t, "", field)
+
+	secs, field = EffectiveCollectionTTL([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLConfigKey, Value: "3600"},
+	})
+	assert.Equal(t, int64(3600), secs)
+	assert.Equal(t, "", field)
+
+	secs, field = EffectiveCollectionTTL([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLFieldKey, Value: "expire_at"},
+	})
+	assert.Equal(t, int64(0), secs)
+	assert.Equal(t, "expire_at", field)
+}
+
 func TestWarmupPolicy(t *testing.T) {
 	t.Run("GetWarmupPolicy", func(t *testing.T) {
 		// Test when warmup key exists

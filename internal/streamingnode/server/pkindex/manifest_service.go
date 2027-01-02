@@ -71,13 +71,14 @@ func NewManifestServiceCommitter(svc ManifestService, reader ObjectReader) Commi
 // CommitFlush implements Committer.
 func (c *manifestServiceCommitter) CommitFlush(ctx context.Context, args FlushArgs) (ManifestView, error) {
 	req := &pkindexpb.CommitFlushRequest{
-		CollectionId:       args.CollectionID,
-		IndexId:            args.IndexID,
-		Vchannel:           args.VChannel,
-		PchannelTerm:       args.PChannelTerm,
-		AddSsts:            sstRefsOf(args.AddSSTs),
-		CheckpointTimeTick: args.CheckpointTimeTick,
-		ResetTimeTick:      args.ResetTimeTick,
+		CollectionId:         args.CollectionID,
+		IndexId:              args.IndexID,
+		Vchannel:             args.VChannel,
+		PchannelTerm:         args.PChannelTerm,
+		AddSsts:              sstRefsOf(args.AddSSTs),
+		CheckpointTimeTick:   args.CheckpointTimeTick,
+		ResetTimeTick:        args.ResetTimeTick,
+		AddDroppedPartitions: droppedPartitionsProtoOf(args.AddDroppedPartitions),
 	}
 	m, err := c.svc.CommitFlush(ctx, req)
 	if err != nil {
@@ -187,12 +188,37 @@ func viewOf(m *pkindexpb.Manifest) ManifestView {
 			TableFormat: sstable.TableFormat(ref.GetTableFormat()),
 		}
 	}
+	var dropped []DroppedPartition
+	if dps := m.GetDroppedPartitions(); len(dps) > 0 {
+		dropped = make([]DroppedPartition, len(dps))
+		for i, dp := range dps {
+			dropped[i] = DroppedPartition{
+				PartitionID:  dp.GetPartitionId(),
+				DropTimeTick: dp.GetDropTimeTick(),
+			}
+		}
+	}
 	return ManifestView{
 		Version:            m.GetVersion(),
 		SSTBasePath:        m.GetSstBasePath(),
 		CheckpointTimeTick: m.GetCheckpointTimeTick(),
 		SSTs:               ssts,
+		DroppedPartitions:  dropped,
 	}
+}
+
+func droppedPartitionsProtoOf(dps []DroppedPartition) []*pkindexpb.DroppedPartition {
+	if len(dps) == 0 {
+		return nil
+	}
+	out := make([]*pkindexpb.DroppedPartition, len(dps))
+	for i, dp := range dps {
+		out[i] = &pkindexpb.DroppedPartition{
+			PartitionId:  dp.PartitionID,
+			DropTimeTick: dp.DropTimeTick,
+		}
+	}
+	return out
 }
 
 // sstRefsOf converts the SSTs of a flush to the proto, preserving order.

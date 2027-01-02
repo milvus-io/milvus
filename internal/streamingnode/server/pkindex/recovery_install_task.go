@@ -39,10 +39,22 @@ import (
 // at least 1.
 func (idx *Index) setCommitted(v ManifestView) {
 	idx.sstStore.mu.Lock()
+	idx.recoveredMu.Lock()
 	view := v
 	idx.recovered = &view
+	idx.recoveredMu.Unlock()
+	idx.sstStore.installedCheckpoint = v.CheckpointTimeTick
+	idx.sstStore.installedDropped = droppedMapOf(v.DroppedPartitions)
+	if v.CheckpointTimeTick > idx.sstStore.retiredTT {
+		idx.sstStore.retiredTT = v.CheckpointTimeTick
+	}
+	idx.sstStore.reconcileDroppedLocked()
+	idx.sstStore.syncDeciderDroppedLocked()
 	idx.sstStore.mu.Unlock()
 	idx.lastCommitted.Store(v.CheckpointTimeTick)
+	// Seed Decider's conservative WAL clock immediately on cold recovery
+	// (ch.ObservedTimeTick() may still be 0 before the first TimeTick).
+	idx.decider.Observe(v.CheckpointTimeTick, nil)
 	idx.ch.refreshDirty(idx)
 }
 
@@ -86,6 +98,7 @@ func (idx *Index) install(ctx context.Context) error {
 	if err := idx.sstStore.installIfNewer(ctx, idx.eng, *view, nil, installGuard{
 		resetTT:              &idx.resetTT,
 		keepDownloadsOnError: true,
+		retireCoveredTT:      view.CheckpointTimeTick,
 	}); err != nil {
 		return idx.closedOr(err)
 	}

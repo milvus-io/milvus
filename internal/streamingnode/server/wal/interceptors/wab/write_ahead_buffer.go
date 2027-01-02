@@ -71,6 +71,20 @@ func (w *WriteAheadBuffer) PersistedTimeTick() (uint64, error) {
 	return w.lastPersistedTimeTickMessage.TimeTick(), nil
 }
 
+// LatestTimeTick returns the latest TimeTick (persisted or volatile) published
+// to this WriteAheadBuffer, or 0 if closed/uninitialized. Every TimeTick in
+// WriteAheadBuffer is allocated from the cluster TSO before subsequent appends
+// allocate their own TimeTicks, so this is a conservative lower bound on any
+// incoming write's visibility TimeTick even on an idle channel in replica mode.
+func (w *WriteAheadBuffer) LatestTimeTick() uint64 {
+	w.cond.L.Lock()
+	defer w.cond.L.Unlock()
+	if w.closed || w.lastTimeTickMessage == nil {
+		return 0
+	}
+	return w.lastTimeTickMessage.TimeTick()
+}
+
 // Append appends a message to the buffer.
 func (w *WriteAheadBuffer) Append(msgs []message.ImmutableMessage, tsMsg message.ImmutableMessage) {
 	w.cond.LockAndBroadcast()

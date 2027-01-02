@@ -64,10 +64,12 @@ type WriteGuard interface {
 	Acquire(ctx context.Context, msg message.MutableMessage) (context.Context, func(err error), error)
 }
 
-// PKIndexTarget binds one vchannel's primary key index decider to its PK type.
+// PKIndexTarget binds one vchannel's primary key index decider to its PK type
+// and optional TIMESTAMPTZ ttl_field specification.
 type PKIndexTarget struct {
 	Decider    dedup.Decider
 	PKDataType schemapb.DataType
+	TTLField   *dedup.TTLFieldSpec
 }
 
 // PKIndexLookup resolves the active primary key index target for a vchannel.

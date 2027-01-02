@@ -56,6 +56,12 @@ message Manifest {
   repeated SSTRef ssts = 6;        // newest first
   string sst_base_path = 7;        // object key prefix of the SST files
   int64 index_id = 8;              // ID of the primary key index
+  repeated DroppedPartition dropped_partitions = 9; // active DropPartition markers, sorted by partition_id
+}
+
+message DroppedPartition {
+  int64 partition_id = 1;
+  uint64 drop_time_tick = 2;
 }
 
 message SSTRef {
@@ -192,7 +198,21 @@ Notes:
 - A flush with no SSTs only moves the checkpoint (or, when `reset_time_tick`
   is set for a collection truncate, replaces the manifest SST list with the
   flush's SSTs — empty when no writes followed the truncate; see
-  [lifecycle](lifecycle.md#truncate-reset-the-index-in-place)).
+  [lifecycle](lifecycle.md#truncate-reset-the-index-in-place)), or persists
+  `add_dropped_partitions` markers on an idle vchannel.
+- `add_dropped_partitions` entries are merged with existing
+  `Manifest.dropped_partitions` (filtering out markers with
+  `drop_time_tick <= reset_time_tick`, deduplicating by `partition_id` keeping
+  the maximum `drop_time_tick`, and sorting ascending by `partition_id`). When
+  the resulting SST list is empty, `dropped_partitions` is cleared because no
+  SST can hold entries of a dropped partition.
+- On a full-manifest compaction (`RetiredPartitions` set at
+  `PlanCheckpointTimeTick`), `applyCompaction` retires every `DroppedPartition`
+  with `partition_id ∈ RetiredPartitions` and
+  `drop_time_tick <= PlanCheckpointTimeTick` once the compaction reaches the
+  tail of the manifest, while preserving concurrent newer drops added by
+  interleaved flushes. `isAppliedCompaction` verifies those covered markers are
+  absent before treating a retry as already applied.
 - Whole-index cleanup calls `Manager.DropIndex(ctx, collectionID, indexID, vchannels)`
   to delete manifest pointers under each vchannel lock, clear cache, and notify
   `Observer.ManifestDropped`, after which GC removes objects under

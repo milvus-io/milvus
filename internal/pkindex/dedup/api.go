@@ -60,11 +60,35 @@ type Decider interface {
 	// registering or probing anything.
 	WaitUntil(tt uint64)
 
+	// SetDroppedPartitions publishes an immutable snapshot of dropped partition
+	// IDs whose entries are treated as logically invisible by Decide. Passing
+	// nil or an empty map clears the filter and restores the zero-decode fast
+	// path when TTL is disabled.
+	SetDroppedPartitions(dropped map[int64]struct{})
+
 	// Close stops the decider: a later Decide fails. It does not wait for the
 	// open intents, they end on their own, and it does not close the engine:
 	// the caller does, and a probe on a closed engine fails with
 	// engine.ErrClosed.
 	Close()
+}
+
+// TTLMode selects how a vchannel's primary key index evaluates row expiration.
+type TTLMode uint8
+
+const (
+	// TTLModeNone disables TTL expiration (all live entries use 9B 0x01).
+	TTLModeNone TTLMode = iota
+	// TTLModeCollectionSeconds computes expiration from write TimeTick + TTLSeconds.
+	TTLModeCollectionSeconds
+	// TTLModeField reads per-row UTC microsecond expiration from a TIMESTAMPTZ field.
+	TTLModeField
+)
+
+// Expiration carries a per-row UTC microsecond expiration for TTLModeField writes.
+type Expiration struct {
+	HasExpireAt bool
+	ExpireAtUs  int64
 }
 
 // Config configures a Decider.
@@ -73,6 +97,13 @@ type Config struct {
 	// committed table set is installed. Until then Decide returns *WaitError.
 	// Nil means ready at once.
 	Ready <-chan struct{}
+	// InitialObservedTT seeds the conservative WAL clock used for TTL
+	// expiration (typically PChannelIndexManager.ObservedTimeTick() at open).
+	InitialObservedTT uint64
+	// TTLMode selects the immutable TTL mode of this index.
+	TTLMode TTLMode
+	// TTLSeconds is the collection.ttl.seconds duration when TTLMode == TTLModeCollectionSeconds.
+	TTLSeconds int64
 }
 
 // WaitError is returned by Decide when the write must wait before it can be
@@ -143,11 +174,30 @@ type DecideRequest struct {
 	// any live key regardless of partition. Ignored for KindPut.
 	PartitionID int64
 
-	// RejectOnConflict is used when Kind == KindPut: when true, if one or more
-	// keys in PKs already exist (in any partition), Decide immediately aborts
-	// the in-flight registration and returns those conflicting batch indices
-	// via WriteIntent.ConflictIndices() instead of CompanionDeletePKs().
+	// RejectOnConflict is used when Kind == KindPut: when true (Insert), if one
+	// or more keys in PKs hit unexpired non-dropped rows, Decide immediately
+	// aborts the in-flight registration and returns those conflicting batch
+	// indices via WriteIntent.ConflictIndices(). Keys hitting expired-but-
+	// uncompacted TTL rows are returned via WriteIntent.CompanionDeletePKs()
+	// (when ConflictIndices is empty) so the write path can upgrade the Insert
+	// to an Upsert V2 with an AllPartitions companion delete. When false
+	// (Upsert), presence is TTL-agnostic so Upsert preserves delete effects on
+	// expired-but-uncompacted rows.
 	RejectOnConflict bool
+
+	// Expirations is used when Kind == KindPut and TTLMode == TTLModeField:
+	// empty when all rows have NULL expiration, or one entry per key
+	// (len == len(PKs)). Ignored for KindDelete.
+	Expirations []Expiration
+
+	// NowTimeTick is an optional conservative lower bound on the incoming
+	// write's visibility TimeTick (allocated from the cluster TSO before this
+	// write allocates its own TimeTick, e.g. WriteAheadBuffer.LatestTimeTick).
+	// When non-zero and Kind == KindPut with RejectOnConflict == true, Decide
+	// evaluates TTL expiration against max(observedTT, NowTimeTick) without
+	// advancing inflightSet.observed or waking WaitUntil, preserving Rule A
+	// strictly. Ignored for Upsert and KindDelete (both are TTL-agnostic).
+	NowTimeTick uint64
 }
 
 // WriteIntent is a decision that has not been confirmed yet. It belongs to one

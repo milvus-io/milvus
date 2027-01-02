@@ -1528,6 +1528,25 @@ func TestBuildSchemaForDropField(t *testing.T) {
 		require.ErrorContains(t, err, "referenced by function bm25 as output, drop function first")
 	})
 
+	t.Run("field referenced by ttl_field rejected", func(t *testing.T) {
+		coll := baseColl()
+		coll.Properties = []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLFieldKey, Value: "extra"},
+		}
+		_, _, _, err := buildSchemaForDropField(coll, "extra", 0)
+		require.ErrorContains(t, err, "referenced by collection property ttl_field, drop the property first")
+	})
+
+	t.Run("field referenced by second duplicate ttl_field entry rejected", func(t *testing.T) {
+		coll := baseColl()
+		coll.Properties = []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLFieldKey, Value: "other"},
+			{Key: common.CollectionTTLFieldKey, Value: "extra"},
+		}
+		_, _, _, err := buildSchemaForDropField(coll, "extra", 0)
+		require.ErrorContains(t, err, "referenced by collection property ttl_field, drop the property first")
+	})
+
 	t.Run("drop by field id", func(t *testing.T) {
 		schema, _, droppedFieldIDs, err := buildSchemaForDropField(baseColl(), "", 101)
 		require.NoError(t, err)
