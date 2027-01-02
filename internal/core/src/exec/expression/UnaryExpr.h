@@ -473,7 +473,7 @@ struct UnaryElementFunc {
             if (!HasArrayElementAt(src[offset], index)) {                \
                 res[i] = false;                                          \
                 valid_res[i] = false;                                    \
-                continue;                                                \
+                break;                                                   \
             }                                                            \
             auto array_data =                                            \
                 src[offset].template get_data_unchecked<GetType>(index); \

@@ -14,8 +14,8 @@
 // public domain. The author hereby disclaims copyright to this source
 // code.
 
-#ifndef _MURMURHASH3_H_
-#define _MURMURHASH3_H_
+#ifndef MILVUS_RESCORES_MURMURHASH3_H_
+#define MILVUS_RESCORES_MURMURHASH3_H_
 
 #include <stdint.h>
 
@@ -43,4 +43,4 @@ MurmurHash3_x64_64_Special(const uint64_t key, const uint64_t seed);
 }
 #endif
 
-#endif  // _MURMURHASH3_H_
+#endif  // MILVUS_RESCORES_MURMURHASH3_H_

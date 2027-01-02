@@ -199,7 +199,8 @@ struct LoadTaskGroup {
         if (!tasks_.push(owned.get())) {
             throw std::bad_alloc();
         }
-        owned.release();
+        // Ownership transferred to tasks_ lock-free queue.
+        [[maybe_unused]] auto* published = owned.release();
     }
 
     // Call only after reserving a published task from this group.

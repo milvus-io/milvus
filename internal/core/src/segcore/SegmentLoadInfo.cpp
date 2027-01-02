@@ -431,7 +431,7 @@ SegmentLoadInfo::ConvertTextIndexStatsToLoadTextIndexInfo(
 
     // Text match index warmup policy based on scalar field's warmup
     auto [field_has_warmup, field_warmup_policy] =
-        fields->WarmupPolicy(field_id, /*is_vector=*/false, /*is_index=*/false);
+        fields->WarmupPolicy(field_id, /*vector=*/false, /*index=*/false);
     if (field_has_warmup) {
         info->set_warmup_policy(field_warmup_policy);
     }
@@ -471,7 +471,7 @@ SegmentLoadInfo::ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
     info->set_mmap_dir_path(mmap_config.GetJsonStatsMmapPath());
 
     auto [field_has_warmup, field_warmup_policy] =
-        fields->WarmupPolicy(field_id, /*is_vector=*/false, /*is_index=*/false);
+        fields->WarmupPolicy(field_id, /*vector=*/false, /*index=*/false);
     if (field_has_warmup) {
         info->set_warmup_policy(field_warmup_policy);
     }

@@ -602,8 +602,8 @@ SortByPath(std::vector<std::string>& paths) {
     std::sort(paths.begin(),
               paths.end(),
               [](const std::string& a, const std::string& b) {
-                  return std::stol(a.substr(a.find_last_of("/") + 1)) <
-                         std::stol(b.substr(b.find_last_of("/") + 1));
+                  return std::stol(a.substr(a.find_last_of('/') + 1)) <
+                         std::stol(b.substr(b.find_last_of('/') + 1));
               });
 }
 
@@ -625,8 +625,8 @@ inline void
 SortByPath(std::vector<T>& paths) {
     std::sort(paths.begin(), paths.end(), [](const T& a, const T& b) {
         return std::stol(
-                   a.file_path.substr(a.file_path.find_last_of("/") + 1)) <
-               std::stol(b.file_path.substr(b.file_path.find_last_of("/") + 1));
+                   a.file_path.substr(a.file_path.find_last_of('/') + 1)) <
+               std::stol(b.file_path.substr(b.file_path.find_last_of('/') + 1));
     });
 }
 

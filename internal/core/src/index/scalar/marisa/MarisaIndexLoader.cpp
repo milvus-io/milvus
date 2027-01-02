@@ -554,7 +554,7 @@ MarisaIndexLoader::Load(milvus::OpContext* context,
             GetValueFromConfig<int64_t>(options_.params, INDEX_NUM_ROWS_KEY);
         // Legacy LoadInfo uses zero for both missing counts and empty segments.
         if (rows && *rows > 0) {
-            count = *rows;
+            count = rows;
         }
     }
     const auto value_type = ParseValueType(options_.params);

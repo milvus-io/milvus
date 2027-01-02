@@ -226,6 +226,7 @@ SortBuffer::ShrinkCandidates() {
     // Select the best limit_ candidates with a selection algorithm
     // (nth_element, O(n) on average), release the rest for reuse and remember
     // the worst kept row as the rejection threshold.
+    // NOLINTNEXTLINE(bugprone-nondeterministic-pointer-iteration-order)
     std::nth_element(sorted_rows_.begin(),
                      sorted_rows_.begin() + (limit_ - 1),
                      sorted_rows_.end(),
@@ -306,12 +307,14 @@ SortBuffer::Sort() {
     // when k is moderately large.
     if (limit_ > 0 && limit_ < static_cast<int64_t>(sorted_rows_.size()) / 2) {
         int64_t k = std::min(limit_, static_cast<int64_t>(sorted_rows_.size()));
+        // NOLINTNEXTLINE(bugprone-nondeterministic-pointer-iteration-order)
         std::partial_sort(sorted_rows_.begin(),
                           sorted_rows_.begin() + k,
                           sorted_rows_.end(),
                           comparator);
         LOG_DEBUG("SortBuffer: used partial_sort for top-{}", k);
     } else {
+        // NOLINTNEXTLINE(bugprone-nondeterministic-pointer-iteration-order)
         std::sort(sorted_rows_.begin(), sorted_rows_.end(), comparator);
         LOG_DEBUG("SortBuffer: used full sort for {} rows",
                   sorted_rows_.size());

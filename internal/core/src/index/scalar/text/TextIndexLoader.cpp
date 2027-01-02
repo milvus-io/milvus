@@ -459,7 +459,7 @@ TextIndexLoader::Load(milvus::OpContext* context,
     const auto rows =
         GetValueFromConfig<int64_t>(options_.params, INDEX_NUM_ROWS_KEY);
     if (rows && *rows > 0)
-        count = *rows;
+        count = rows;
     const auto runtime = ParseRuntimeParams(options_.params);
     const IndexMetadata metadata{
         ReaderCaps{.text_match = true, .nested = runtime.nested},

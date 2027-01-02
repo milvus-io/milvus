@@ -1612,14 +1612,14 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     // descriptor so disjoint projections share residency without copying files.
     std::unordered_map<const Binlog*, Binlog> summaries;
     std::unordered_map<FieldId, Binlog> missing_fields;
-    auto sized_descriptor = [&](const Binlog& src) -> const Binlog& {
-        if (const auto it = summaries.find(&src); it != summaries.end()) {
-            return it->second;
+    auto sized_descriptor = [&](const Binlog* src) -> const Binlog* {
+        if (const auto it = summaries.find(src); it != summaries.end()) {
+            return &it->second;
         }
-        bool missing = src.binlogs().empty();
+        bool missing = src->binlogs().empty();
         uint64_t known = 0;
         uint64_t rows = 0;
-        for (const auto& log : src.binlogs()) {
+        for (const auto& log : src->binlogs()) {
             const auto size =
                 log.memory_size() != 0 ? log.memory_size() : log.log_size();
             missing |= size <= 0;
@@ -1629,26 +1629,26 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         // V2 needs per-file maxima. Keep the original if a signed proto
         // counter cannot represent the sum losslessly.
         if (!missing &&
-            (input.storage_version() != 3 || src.binlogs_size() == 1 ||
+            (input.storage_version() != 3 || src->binlogs_size() == 1 ||
              known > std::numeric_limits<int64_t>::max() ||
              rows > std::numeric_limits<int64_t>::max())) {
             return src;
         }
-        auto& dst = summaries.try_emplace(&src).first->second;
-        dst.set_fieldid(src.fieldid());
+        auto& dst = summaries.try_emplace(src).first->second;
+        dst.set_fieldid(src->fieldid());
         if (!missing) {
-            *dst.mutable_child_fields() = src.child_fields();
+            *dst.mutable_child_fields() = src->child_fields();
             auto* log = dst.add_binlogs();
             log->set_entries_num(rows);
             log->set_memory_size(known);
-            return dst;
+            return &dst;
         }
         uint64_t bytes = 0;
-        if (src.child_fields().empty()) {
-            bytes = field_bytes(FieldId(src.fieldid()));
+        if (src->child_fields().empty()) {
+            bytes = field_bytes(FieldId(src->fieldid()));
         } else {
             std::unordered_set<int64_t> seen;
-            for (auto id : src.child_fields()) {
+            for (auto id : src->child_fields()) {
                 if (seen.insert(id).second) {
                     dst.add_child_fields(id);
                     bytes = SaturatingAdd(bytes, field_bytes(FieldId(id)));
@@ -1656,7 +1656,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             }
         }
         set_projection_size(dst, std::max(known, bytes));
-        return dst;
+        return &dst;
     };
     if (input.storage_version() == 3 && !diff.load_external_manifest) {
         estimate_options.projection_rows = projection_rows;
@@ -1696,7 +1696,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         projection.vortex_files = vortex_files;
         auto& descriptors = projection.descriptors;
         if (source) {
-            source = &sized_descriptor(*source);
+            source = sized_descriptor(source);
             descriptors.push_back(source);
         }
         proto::segcore::FieldBinlog fallback;
@@ -1736,7 +1736,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                 matched_groups.end());
             descriptors.reserve(matched_groups.size());
             for (const auto i : matched_groups) {
-                descriptors.push_back(&sized_descriptor(supplied.Get(i)));
+                descriptors.push_back(sized_descriptor(&supplied.Get(i)));
                 append_sizes(fallback, *descriptors.back());
             }
             if (!covered.empty() && covered.size() != ids.size()) {
@@ -1830,7 +1830,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         // rather than charging every supplied binlog for every missing group.
         auto* group = input.add_fields();
         for (const auto& descriptor : supplied) {
-            const auto& candidate = sized_descriptor(descriptor);
+            const auto& candidate = *sized_descriptor(&descriptor);
             append_sizes(*group, candidate);
             for (const auto& log : candidate.binlogs()) {
                 unknown_bytes = SaturatingAdd(

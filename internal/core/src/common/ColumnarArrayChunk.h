@@ -604,8 +604,8 @@ class ColumnarArrayChunk final : public Chunk {
                 for (size_t i = begin_index; i < end_index; ++i) {
                     data->Add(!leaf_nullable ||
                                       child.isValid(static_cast<int>(i))
-                                  ? values[i]
-                                  : 0);
+                                  ? values[i] != 0
+                                  : false);
                 }
                 return;
             }

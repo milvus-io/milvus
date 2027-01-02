@@ -107,6 +107,10 @@ class BitsetBase {
     template <typename, typename, bool>
     friend class Bitset;
 
+    friend ImplT;
+
+    BitsetBase() = default;
+
  public:
     using policy_type = PolicyT;
     using data_type = typename policy_type::data_type;

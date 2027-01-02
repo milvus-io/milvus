@@ -15,30 +15,62 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# The checks defined here will be run and will display by default as warnings.
-Checks: >
-    -*, clang-diagnostic-*, -clang-diagnostic-error,
-    clang-analyzer-*,
-    google-*, -google-runtime-references, -google-readability-todo,
-    modernize-*, -modernize-use-trailing-return-type, -modernize-use-nodiscard,
-    performance-*,
-    bugprone-bool-pointer-implicit-conversion,
-    bugprone-branch-clone,
-    bugprone-dangling-handle,
-    bugprone-exception-escape,
-    bugprone-inaccurate-erase,
-    
+# Phased clang-tidy checks for Milvus C++ (internal/core/src/).
+# Currently enabled: Batch 1 (zero-hit checks) + Batch 2 (low-hit high-signal checks).
+# Deferred for follow-up batches:
+#   Batch 3: bugprone-implicit-widening-of-multiplication-result,
+#            bugprone-exception-escape, bugprone-casting-through-void,
+#            bugprone-suspicious-stringview-data-usage,
+#            performance-move-const-arg, performance-unnecessary-copy-initialization,
+#            cppcoreguidelines-pro-type-cstyle-cast, cppcoreguidelines-pro-type-const-cast,
+#            google-explicit-constructor, google-build-using-namespace,
+#            google-runtime-int, misc-definitions-in-headers,
+#            modernize-use-nullptr, modernize-use-override, modernize-use-emplace,
+#            readability-container-size-empty
+#   Batch 4: bugprone-narrowing-conversions, bugprone-unchecked-optional-access,
+#            performance-unnecessary-value-param,
+#            cppcoreguidelines-avoid-non-const-global-variables,
+#            readability-braces-around-statements
+Checks: >-
+  -*,
+  bugprone-*,
+  -bugprone-macro-parentheses,
+  -bugprone-branch-clone,
+  -bugprone-signed-char-misuse,
+  -bugprone-misplaced-widening-cast,
+  -bugprone-sizeof-expression,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-unused-local-non-trivial-variable,
+  -bugprone-empty-catch,
+  -bugprone-forward-declaration-namespace,
+  -bugprone-narrowing-conversions,
+  -bugprone-unchecked-optional-access,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-exception-escape,
+  -bugprone-casting-through-void,
+  -bugprone-suspicious-stringview-data-usage,
+  performance-*,
+  -performance-inefficient-string-concatenation,
+  -performance-no-int-to-ptr,
+  -performance-enum-size,
+  -performance-unnecessary-value-param,
+  -performance-move-const-arg,
+  -performance-unnecessary-copy-initialization,
+  cppcoreguidelines-interfaces-global-init,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-rvalue-reference-param-not-moved,
+  cppcoreguidelines-virtual-class-destructor,
+  google-global-names-in-headers,
+  misc-throw-by-value-catch-by-reference,
+  hicpp-exception-baseclass,
+  modernize-use-bool-literals
 
-# produce HeaderFilterRegex from core/build-support/lint_exclusions.txt with:
-# echo -n '^?!('; sed -e 's/*/\.*/g' core/build-support/lint_exclusions.txt | tr '\n' '|'; echo ')$'
-HeaderFilterRegex: '^?!(.*cmake-build-debug.*|.*cmake-build-release.*|.*cmake_build.*|.*thirdparty.*|.*src/grpc.*|.*output.*|.*unittest.*|.*src/pb.*)$'
-AnalyzeTemporaryDtors: true
+WarningsAsErrors: '*'
+
+# Match first-party headers under internal/core/src/ while excluding generated
+# protobuf headers under internal/core/src/pb/ (POSIX ERE compatible across LLVM versions).
+HeaderFilterRegex: '.*/internal/core/src/([^p]|p[^b]|pb[^/]).*'
+FormatStyle: none
 CheckOptions:
-  - key:             google-readability-braces-around-statements.ShortStatementLines
-    value:           '1'
-  - key:             google-readability-function-size.StatementThreshold
-    value:           '200'
-  - key:             google-readability-namespace-comments.ShortNamespaceLines
-    value:           '10'
-  - key:             google-readability-namespace-comments.SpacesBeforeComments
-    value:           '2'
+  - key:             cppcoreguidelines-rvalue-reference-param-not-moved.IgnoreUnnamedParams
+    value:           'true'

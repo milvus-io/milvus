@@ -106,7 +106,7 @@ FreeOwnedColumnGroups(LoonColumnGroups* groups) {
                 for (uint32_t j = 0; j < group.num_of_columns; ++j) {
                     free(const_cast<char*>(group.columns[j]));
                 }
-                free(const_cast<char**>(group.columns));
+                free(static_cast<void*>(const_cast<char**>(group.columns)));
             }
             free(const_cast<char*>(group.format));
             if (group.files != nullptr) {
@@ -117,13 +117,15 @@ FreeOwnedColumnGroups(LoonColumnGroups* groups) {
                         for (uint32_t k = 0; k < file.num_properties; ++k) {
                             free(const_cast<char*>(file.property_keys[k]));
                         }
-                        free(const_cast<char**>(file.property_keys));
+                        free(static_cast<void*>(
+                            const_cast<char**>(file.property_keys)));
                     }
                     if (file.property_values != nullptr) {
                         for (uint32_t k = 0; k < file.num_properties; ++k) {
                             free(const_cast<char*>(file.property_values[k]));
                         }
-                        free(const_cast<char**>(file.property_values));
+                        free(static_cast<void*>(
+                            const_cast<char**>(file.property_values)));
                     }
                 }
                 free(group.files);

@@ -571,6 +571,7 @@ class DeletedRecord {
     get_snapshots() const {
         std::shared_lock<std::shared_mutex> lock(snap_lock_);
         std::vector<std::pair<Timestamp, BitsetType>> snapshots;
+        snapshots.reserve(snapshots_.size());
         for (const auto& snap : snapshots_) {
             snapshots.emplace_back(snap.first, snap.second.clone());
         }
